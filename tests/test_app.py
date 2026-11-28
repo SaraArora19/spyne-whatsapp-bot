@@ -188,6 +188,35 @@ class WebhookTests(unittest.TestCase):
             release.set()
             self.assertTrue(done.wait(5))
 
+    # --- status logging -------------------------------------------------------
+
+    def test_failed_status_logged_in_full(self):
+        payload = copy.deepcopy(STATUS_PAYLOAD)
+        payload["entry"][0]["changes"][0]["value"]["statuses"] = [
+            {"id": "wamid.OUT", "status": "failed", "timestamp": "1795877060", "recipient_id": SENDER,
+             "errors": [{"code": 131047, "title": "Re-engagement message",
+                         "message": "Re-engagement message",
+                         "error_data": {"details": "More than 24 hours have passed"}}]},
+            {"id": "wamid.OUT2", "status": "read", "recipient_id": SENDER},
+        ]
+        with self.assertLogs("whatsapp", level="INFO") as logs:
+            r = self.post(payload)
+        self.assertEqual(r.status_code, 200)
+        out = "\n".join(logs.output)
+        for part in ("status failed for message wamid.OUT to " + SENDER, "code=131047",
+                     "title='Re-engagement message'", "message='Re-engagement message'",
+                     "details='More than 24 hours have passed'",
+                     "status read for message wamid.OUT2 to " + SENDER):
+            self.assertIn(part, out)
+        self.assertTrue(any(line.startswith("WARNING") and "131047" in line for line in logs.output))
+        self.send_text.assert_not_called()
+
+    def test_delivered_status_logged(self):
+        with self.assertLogs("whatsapp", level="INFO") as logs:
+            self.post(STATUS_PAYLOAD)
+        self.assertIn(f"INFO:whatsapp:status delivered for message wamid.OUT to {SENDER} at None",
+                      logs.output)
+
     # --- signature check (only when WHATSAPP_APP_SECRET is set) --------------
 
     def test_signature_required_when_secret_set(self):

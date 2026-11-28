@@ -16,6 +16,7 @@ Configuration (.env):
 
 import hashlib
 import hmac
+import json
 import logging
 import mimetypes
 import os
@@ -110,6 +111,10 @@ def webhook():
         return "Forbidden", 403
     payload = request.get_json(silent=True)
     try:
+        log_statuses(payload)
+    except Exception:
+        log.exception("could not log statuses: %r", payload)
+    try:
         message = parse_message(payload)
     except Exception:
         log.exception("could not parse webhook payload: %r", payload)
@@ -145,6 +150,43 @@ def parse_message(payload):
         return None
     media_id = (msg.get("image") or {}).get("id") if msg.get("type") == "image" else None
     return {"id": msg["id"], "from": msg["from"], "type": msg.get("type"), "media_id": media_id}
+
+
+def iter_statuses(payload):
+    """Yield every item of value.statuses across all entries and changes."""
+    if not isinstance(payload, dict):
+        return
+    for entry in payload.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        for change in entry.get("changes") or []:
+            value = change.get("value") if isinstance(change, dict) else None
+            if not isinstance(value, dict):
+                continue
+            for status in value.get("statuses") or []:
+                if isinstance(status, dict):
+                    yield status
+
+
+def log_statuses(payload):
+    """Log every status webhook in full: status (sent/delivered/read/failed),
+    recipient, outgoing message ID and the complete errors array. Failures are
+    logged at WARNING level."""
+    for status in iter_statuses(payload):
+        state = status.get("status")
+        errors = status.get("errors") or []
+        level = logging.WARNING if state == "failed" or errors else logging.INFO
+        log.log(level, "status %s for message %s to %s at %s",
+                state, status.get("id"), status.get("recipient_id"), status.get("timestamp"))
+        for i, err in enumerate(errors, 1):
+            if not isinstance(err, dict):
+                log.log(level, "  error %d/%d: %r", i, len(errors), err)
+                continue
+            details = (err.get("error_data") or {}).get("details") \
+                if isinstance(err.get("error_data"), dict) else err.get("error_data")
+            log.log(level, "  error %d/%d: code=%s title=%r message=%r details=%r",
+                    i, len(errors), err.get("code"), err.get("title"), err.get("message"), details)
+            log.log(level, "  error %d/%d raw: %s", i, len(errors), json.dumps(err, ensure_ascii=False))
 
 
 def _valid_signature(raw, header):
