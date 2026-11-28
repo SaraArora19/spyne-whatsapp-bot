@@ -18,6 +18,7 @@ import base64
 import io
 import json
 import os
+import re
 import time
 
 import requests
@@ -32,14 +33,21 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 API_REVISION = "2026-05-20"
 
-# Vision/JSON model: the docs' recommended general model for new projects.
-VISION_MODEL = "gemini-4-hydrogen"
+# Analysis models, tried in order. gemini-3.5-flash-lite: stable, light,
+# image input + structured outputs. gemini-4-hydrogen: fallback.
+VISION_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
 # Image editing: stable Nano Banana 2. ("gemini-nano-banana-2.1" is newer but
 # still marked "New", not stable.)
-IMAGE_MODEL = "gemini-3.1-flash-image"
+IMAGE_MODELS = ["gemini-3.1-flash-image"]
 
 ANALYSIS_TIMEOUT = 60
 EDIT_TIMEOUT = 180
+
+# Retry policy for overload (503) / rate limit (429).
+BACKOFF_503 = [2, 4, 8]  # seconds before retry 1, 2, 3
+DEFAULT_429_WAIT = 15  # if the error doesn't say how long to wait
+MAX_429_WAIT = 90  # never block longer than this on one wait
+RETRYABLE = {429, 500, 502, 503, 504}
 MAX_WIDTH = 1600
 LABEL_TEXT = "Target preview"
 NOT_CAR_MESSAGE = (
@@ -112,9 +120,13 @@ def make_target_image(input_path, output_path=None):
     img = ImageOps.exif_transpose(Image.open(input_path)).convert("RGB")
     jpeg = _to_jpeg_bytes(img)
 
-    analysis = _analyse(jpeg)
-    shot_type = analysis["shot_type"]
-    issues = analysis["issues"]
+    try:
+        analysis = _analyse(jpeg)
+        shot_type, issues = analysis["shot_type"], analysis["issues"]
+    except RefurbError as exc:
+        # Don't fail the job: generic repair instructions, assume exterior.
+        print(f"[refurb] analysis unavailable, continuing without it: {exc}")
+        shot_type, issues = "exterior", None
     if shot_type == "not_car":
         return None, NOT_CAR_MESSAGE
 
@@ -142,7 +154,6 @@ def make_target_image(input_path, output_path=None):
 
 def _analyse(jpeg):
     body = {
-        "model": VISION_MODEL,
         "input": [
             {"type": "text", "text": ANALYSIS_PROMPT},
             {"type": "image", "mime_type": "image/jpeg", "data": _b64(jpeg)},
@@ -153,7 +164,7 @@ def _analyse(jpeg):
             "schema": ANALYSIS_SCHEMA,
         },
     }
-    data = _post(body, ANALYSIS_TIMEOUT, "analyse the photo")
+    data = _call(VISION_MODELS, body, ANALYSIS_TIMEOUT, "analyse the photo")
     text = _output_text(data)
     try:
         result = json.loads(text)
@@ -176,14 +187,14 @@ def _analyse(jpeg):
 
 def _edit(jpeg, size, shot_type, issues):
     fixes = "; ".join(
-        f"{i['issue']} on {i['location']}" if i["location"] else i["issue"] for i in issues
+        f"{i['issue']} on {i['location']}" if i["location"] else i["issue"]
+        for i in issues or []
     ) or "no specific issues listed; do a general reconditioning clean-up"
     prompt = EDIT_PROMPT.format(
         fixes=fixes,
         interior_extra=", upholstery, carpets and dashboard" if shot_type == "interior" else "",
     )
     body = {
-        "model": IMAGE_MODEL,
         "input": [
             {"type": "text", "text": prompt},
             {"type": "image", "mime_type": "image/jpeg", "data": _b64(jpeg)},
@@ -195,7 +206,7 @@ def _edit(jpeg, size, shot_type, issues):
             "image_size": "2K",
         },
     }
-    data = _post(body, EDIT_TIMEOUT, "generate the target image")
+    data = _call(IMAGE_MODELS, body, EDIT_TIMEOUT, "generate the target image")
     raw = _output_image(data)
     if raw is None:
         raise RefurbError(
@@ -208,39 +219,112 @@ def _edit(jpeg, size, shot_type, issues):
         raise RefurbError("The image service returned an unreadable image. Please try again.")
 
 
-def _post(body, timeout, action):
+def _call(models, body, timeout, action):
+    """POST `body` to the first model that answers.
+
+    Each round tries every model in order; a 429 / 503 / 5xx / timeout from
+    one model moves straight on to the next. If a whole round fails, wait and
+    retry (up to len(BACKOFF_503) more rounds): on 429 for the number of
+    seconds the error asks for ("retry in Ns"), on 503 and other transient
+    errors with exponential backoff (2 s, 4 s, 8 s). If both happened, wait
+    for whichever model should be available first.
+    """
+    last = f"Couldn't {action}."
+    for rnd in range(len(BACKOFF_503) + 1):
+        waits = []
+        for model in models:
+            try:
+                return _post_once(model, body, timeout, action)
+            except _Retryable as exc:
+                last = exc.message
+                print(f"[refurb] {model}: {exc.message}")
+                if exc.retry_after is not None:
+                    waits.append(min(exc.retry_after, MAX_429_WAIT))
+                elif rnd < len(BACKOFF_503):
+                    waits.append(BACKOFF_503[rnd])
+            except _TryNextModel as exc:
+                last = exc.message
+                print(f"[refurb] {model}: {exc.message}")
+        if not waits or rnd == len(BACKOFF_503):
+            break
+        delay = min(waits)
+        print(f"[refurb] all models busy for '{action}'; retrying in {delay:g}s")
+        time.sleep(delay)
+    raise RefurbError(last)
+
+
+class _Retryable(Exception):
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after  # seconds, for 429
+
+
+class _TryNextModel(Exception):
+    """Non-transient for this model (e.g. model not found); others may work."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
+def _post_once(model, body, timeout, action):
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Api-Revision": API_REVISION,
         "Content-Type": "application/json",
     }
-    last = None
-    for attempt in range(2):  # one retry for rate limits / transient errors
+    try:
+        r = requests.post(API_URL, headers=headers, json={"model": model, **body}, timeout=timeout)
+    except requests.Timeout:
+        raise _Retryable(f"Couldn't {action}: the image service timed out.")
+    except requests.RequestException:
+        raise _Retryable(f"Couldn't {action}: the image service is unreachable.")
+
+    if r.ok:
         try:
-            r = requests.post(API_URL, headers=headers, json=body, timeout=timeout)
-        except requests.Timeout:
-            last = f"Couldn't {action}: the image service timed out."
-        except requests.RequestException:
-            last = f"Couldn't {action}: the image service is unreachable."
-        else:
-            if r.ok:
-                data = r.json()
-                status = data.get("status")
-                if status in (None, "completed"):
-                    return data
-                detail = "; ".join(e.get("message", "") for e in data.get("errors") or [])
-                raise RefurbError(f"Couldn't {action} (status: {status}). {detail}".strip())
-            if r.status_code in (400, 401, 403, 404):
-                msg = _error_message(r)
-                print(f"[refurb] Gemini {r.status_code}: {msg}")
-                if r.status_code in (401, 403):
-                    raise RefurbError("Image service rejected the API key. Check GEMINI_API_KEY.")
-                raise RefurbError(f"Couldn't {action}: {msg}")
-            last = f"Couldn't {action}: image service error {r.status_code}. Please try again shortly."
-            print(f"[refurb] Gemini {r.status_code}: {_error_message(r)}")
-        if attempt == 0:
-            time.sleep(2)
-    raise RefurbError(last)
+            data = r.json()
+        except ValueError:
+            raise _TryNextModel(f"Couldn't {action}: unreadable response from the image service.")
+        status = data.get("status")
+        if status in (None, "completed"):
+            return data
+        detail = "; ".join(e.get("message", "") for e in data.get("errors") or [])
+        raise _TryNextModel(f"Couldn't {action} (status: {status}). {detail}".strip())
+
+    msg = _error_message(r)
+    if r.status_code in (401, 403):
+        print(f"[refurb] {model}: {r.status_code} {msg}")
+        raise RefurbError("Image service rejected the API key. Check GEMINI_API_KEY.")
+    if r.status_code == 429:
+        wait = _retry_after(r, msg)
+        raise _Retryable(
+            f"Couldn't {action}: rate limit reached (429), retry in {wait:g}s. {msg}",
+            retry_after=wait,
+        )
+    if r.status_code in RETRYABLE:
+        raise _Retryable(f"Couldn't {action}: service overloaded ({r.status_code}). {msg}")
+    raise _TryNextModel(f"Couldn't {action}: {r.status_code} {msg}")
+
+
+def _retry_after(r, msg):
+    """Seconds to wait after a 429: the "retry in Ns" text, RetryInfo's
+    retryDelay, or the Retry-After header, else a default."""
+    m = re.search(r"retry in\s+([\d.]+)\s*(ms|s)\b", msg or "", re.IGNORECASE)
+    if m:
+        value = float(m.group(1))
+        return value / 1000 if m.group(2).lower() == "ms" else value
+    try:
+        for d in (r.json().get("error") or {}).get("details") or []:
+            delay = d.get("retryDelay")
+            if isinstance(delay, str) and delay.endswith("s"):
+                return float(delay[:-1])
+    except (ValueError, AttributeError):
+        pass
+    header = r.headers.get("Retry-After")
+    if header and header.strip().replace(".", "", 1).isdigit():
+        return float(header)
+    return float(DEFAULT_429_WAIT)
 
 
 def _error_message(r):
@@ -325,6 +409,11 @@ def _add_label(img):
 
 
 def _caption(issues, limit=1500):
+    if issues is None:  # analysis step failed
+        return (
+            "Target preview. Issue list unavailable (the inspection service was busy), "
+            "so this shows a general reconditioning. Please inspect the car manually."
+        )
     if not issues:
         return "Target preview. No visible cosmetic issues found."
     lines = ["Target preview. To reach this, fix:"]
