@@ -37,7 +37,7 @@ from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
 from detailing import detail
-from pipeline import load_image, process_image_with_stats
+from pipeline import load_image, process_image_with_stats, rotate_image
 from targeted_fixes import EDITABLE, apply_fixes
 
 load_dotenv()
@@ -83,6 +83,12 @@ ANALYSIS_SCHEMA = {
             "description": "exterior: outside of a car (whole or partial). "
             "interior: cabin, seats, dashboard, boot. not_car: anything else.",
         },
+        "rotation": {
+            "type": "integer",
+            "enum": [0, 90, 180, 270],
+            "description": "Clockwise degrees to rotate the image so the scene is upright "
+            "(ground at the bottom). 0 if already upright.",
+        },
         "issues": {
             "type": "array",
             "description": "Visible cosmetic issues only. Empty if none.",
@@ -105,7 +111,7 @@ ANALYSIS_SCHEMA = {
             },
         },
     },
-    "required": ["shot_type", "issues"],
+    "required": ["shot_type", "rotation", "issues"],
 }
 
 ANALYSIS_PROMPT = """You are inspecting a used-car photo for a dealer's reconditioning team.
@@ -121,8 +127,11 @@ Issue types:
 - broken_part: cracked, broken or missing light, mirror, bumper, trim, glass (for
   interiors: tears, cracks, broken parts)
 
+rotation: if the photo is sideways or upside down, the clockwise rotation (90, 180 or
+270) that makes it upright; otherwise 0. A slightly tilted camera is still 0.
+
 box_2d is [ymin, xmin, ymax, xmax] with integer coordinates normalised to 0-1000
-(0,0 = top-left of the image). One box per issue; box the damaged area tightly, not
+(0,0 = top-left of the image AS GIVEN, before any rotation). One box per issue; box the damaged area tightly, not
 the whole panel. Only report what you can actually see. Do not guess hidden damage.
 Reflections of the sky or surroundings on paint are NOT issues. No cost estimates."""
 
@@ -153,14 +162,18 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
             raise RefurbError("GEMINI_API_KEY is not set")
         img = load_image(input_path)  # EXIF-corrected: boxes refer to this
         analysis = _analyse(_to_jpeg_bytes(img))
-        shot_type, issues = analysis["shot_type"], analysis["issues"]
+        shot_type, rotation = analysis["shot_type"], analysis["rotation"]
+        # Boxes come in the frame Gemini saw; move them into the upright frame
+        # that the pipeline will process.
+        issues = [{**i, "box_2d": rotate_box(i["box_2d"], rotation)} for i in analysis["issues"]]
         gemini_shot = shot_type
     except RefurbError as exc:
         # Don't fail the job: detailing only, caption says no issue list.
         print(f"[refurb] analysis unavailable, continuing without it: {exc}")
-        shot_type, issues, gemini_shot = None, None, None
+        shot_type, issues, gemini_shot, rotation = None, None, None, 0
     if shot_type == "not_car":
-        return None, NOT_CAR_MESSAGE, {"gemini_shot_type": "not_car", "issues": issues or []}
+        return None, NOT_CAR_MESSAGE, {"gemini_shot_type": "not_car", "issues": issues or [],
+                                       "rotation": rotation}
 
     if output_path is None:
         output_path = f"{os.path.splitext(input_path)[0]}_target.jpg"
@@ -188,17 +201,35 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     _, stats = process_image_with_stats(
         input_path, output_path, enhance=enhance,
         force_interior=(shot_type == "interior"), force_exterior=(shot_type == "exterior"),
+        rotate=rotation,
     )
     _add_label(load_image(output_path)).save(output_path, "JPEG", quality=92, optimize=True)
 
     info = {
         "gemini_shot_type": gemini_shot,
         "pipeline_shot_type": stats["shot_type"],
-        "issues": issues or [],
+        "rotation": rotation,
+        "mask_largest_frac": stats["mask_largest_frac"],
+        "mask_solidity": stats["mask_solidity"],
+        "studio_skipped": stats.get("studio_skipped"),
+        "issues": issues or [],  # box_2d in the upright (rotated) frame
         "fixes": fixes_log,
         "scratches_filled": stats.get("scratches_filled", 0),
     }
     return output_path, _caption(issues), info
+
+
+def rotate_box(box_2d, degrees_cw):
+    """Map a normalised [ymin, xmin, ymax, xmax] box through a clockwise
+    rotation of the image by 0/90/180/270 degrees."""
+    ymin, xmin, ymax, xmax = box_2d
+    if degrees_cw == 90:  # (x, y) -> (1000 - y, x)
+        return [xmin, 1000 - ymax, xmax, 1000 - ymin]
+    if degrees_cw == 180:  # (x, y) -> (1000 - x, 1000 - y)
+        return [1000 - ymax, 1000 - xmax, 1000 - ymin, 1000 - xmin]
+    if degrees_cw == 270:  # (x, y) -> (y, 1000 - x)
+        return [1000 - xmax, ymin, 1000 - xmin, ymax]
+    return list(box_2d)
 
 
 def box_to_pixels(box_2d, width, height, pad=BOX_PAD):
@@ -237,10 +268,11 @@ BOX_COLOURS = {
 }
 
 
-def save_debug_boxes(input_path, issues, path):
+def save_debug_boxes(input_path, issues, path, rotation=0):
     """Draw Gemini's boxes (solid) and the padded fix region (thin) with
-    "type severity" labels on the EXIF-corrected original."""
-    img = load_image(input_path)
+    "type severity" labels on the EXIF-corrected original, rotated upright
+    the same way as the processed image (issues' boxes are in that frame)."""
+    img = rotate_image(load_image(input_path), rotation)
     w, h = img.size
     draw = ImageDraw.Draw(img)
     size = max(12, round(w * 0.018))
@@ -307,7 +339,11 @@ def _analyse(jpeg):
             "severity": severity if severity in ("minor", "moderate", "severe") else "",
             "box_2d": box,
         })
-    return {"shot_type": shot_type, "issues": issues}
+    rotation = result.get("rotation", 0)
+    if rotation not in (0, 90, 180, 270):
+        print(f"[refurb] ignoring invalid rotation: {rotation!r}")
+        rotation = 0
+    return {"shot_type": shot_type, "rotation": rotation, "issues": issues}
 
 
 def _call(models, body, timeout, action):

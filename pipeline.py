@@ -12,6 +12,7 @@ local edits. Retouching only happens through the optional `enhance` hook
 
 import os
 
+import cv2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -20,8 +21,22 @@ from rembg.bg import post_process
 from scipy import ndimage  # already a rembg dependency
 
 # rembg's default ("bria-rmbg") is CC BY-NC (non-commercial) and needs
-# several GB of RAM per call. BiRefNet-lite is MIT-licensed and much lighter.
-REMBG_MODEL = "birefnet-general-lite"
+# several GB of RAM per call. Compared on the samples (samples/compare/):
+# isnet-general-use kept the tyre corner and mirrors that birefnet-general-lite
+# trimmed, and runs ~1 s/image vs ~8 s on this CPU.
+REMBG_MODEL = "isnet-general-use"
+
+# Mask shaping (fractions of the car's bounding-box height).
+BOTTOM_BAND = 0.30  # bottom 30% of the car: lower alpha threshold (dark tyres)
+ALPHA_THRESHOLD = 128  # 0.5
+BOTTOM_ALPHA_THRESHOLD = 64  # 0.25
+# Ground-shadow removal inside the bottom band.
+SHADOW_DARK_FACTOR = 0.75  # darker than 75% of the lit ground's brightness
+SHADOW_MAX_SAT = 110  # HSV S (0..255); shadow on ground is greyish/dull
+SHADOW_MAX_TEXTURE = 7.0  # local std of L (7x7); paint/shadow are smooth
+TYRE_MIN_TEXTURE = 11.0  # dark AND textured (tread, sidewall) = tyre: protected
+TYRE_PROTECT_PX = 15  # dilation around tyre pixels that is never removed
+SHADOW_MAX_DELTA_E = 22.0  # must match the shadowed ground just outside the mask
 
 
 def _session_options():
@@ -52,6 +67,17 @@ MAX_SEMI_TRANSPARENT = 0.25
 # Exterior shots get the studio background only if the car touches at most
 # this many image edges.
 MAX_STUDIO_BORDERS = 1
+# Mask-quality gate for the studio background.
+MIN_LARGEST_COMPONENT = 0.90  # largest piece >= 90% of the mask area
+MIN_SOLIDITY = 0.75  # largest piece's area / its convex-hull area
+
+# Studio shadow (30% lighter and softer than the first version).
+CONTACT_OPACITY = 0.43
+CONTACT_DEPTH = 0.024  # fall-off below the car, fraction of body width
+CONTACT_BLUR = 0.006
+AMBIENT_OPACITY = 0.21
+AMBIENT_HEIGHT = 0.05
+AMBIENT_BLUR = 0.045
 
 EXTERIOR = "exterior"
 INTERIOR = "interior/close-up"
@@ -69,8 +95,18 @@ def load_image(path):
     return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
 
 
+_ROTATIONS = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+              270: Image.Transpose.ROTATE_90}  # PIL's ROTATE_n is counter-clockwise
+
+
+def rotate_image(img, degrees_cw):
+    """Rotate clockwise by 0/90/180/270 (for photos with no EXIF tag that
+    were still taken sideways or upside down)."""
+    return img.transpose(_ROTATIONS[degrees_cw]) if degrees_cw in _ROTATIONS else img
+
+
 def process_image_with_stats(input_path, output_path=None, enhance=None,
-                             force_interior=False, force_exterior=False):
+                             force_interior=False, force_exterior=False, rotate=0):
     """Like process_image, but also returns a stats dict:
     shot_type, borders_touched, cut_at_bottom, coverage, semi_transparent,
     and mean HSV saturation of the car pixels: sat_before (original),
@@ -87,12 +123,18 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         touches at most MAX_STUDIO_BORDERS image edges; otherwise (or with no
         car mask) the original background is kept, with the enhancement
         still limited to the car mask.
+    rotate: clockwise degrees (0/90/180/270) applied right after loading,
+        e.g. from the vision model's "rotation" field.
+
+    Any exterior also has to pass the mask-quality gate (largest component
+    >= MIN_LARGEST_COMPONENT of the mask, solidity >= MIN_SOLIDITY) to get
+    the studio background; otherwise the original background is kept.
     """
     if output_path is None:
         stem = os.path.splitext(input_path)[0]
         output_path = f"{stem}_processed.jpg"
 
-    img = load_image(input_path)
+    img = rotate_image(load_image(input_path), rotate)
     img.thumbnail((MAX_INPUT_SIDE, MAX_INPUT_SIDE), Image.LANCZOS)
     rgb = np.asarray(img).astype(np.float32) / 255.0
 
@@ -100,6 +142,9 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
     # then get rembg's own post_process (identical to post_process_mask=True).
     raw_mask = np.asarray(remove(img, session=SESSION, only_mask=True).convert("L"))
     stats = _classify(raw_mask)
+    stats["rotation"] = rotate
+    solid = _solid_mask(raw_mask, np.asarray(img))
+    stats.update(_mask_quality(solid))
     alpha = None
     if force_interior:
         stats["shot_type"] = INTERIOR
@@ -107,9 +152,14 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         # Studio background only if the car is cut off on at most one side
         # (usually the bottom). Cut off on 2+ sides, a studio cutout would
         # float with straight cut edges, so keep the original background.
-        alpha = _firm_mask(raw_mask)
+        alpha = _finish_mask(solid)
         studio = (alpha >= 128).any() and stats["borders_touched"] <= MAX_STUDIO_BORDERS
         stats["shot_type"] = EXTERIOR if studio else INTERIOR
+    # Quality gate: a fragmented or ragged mask would make a bad cutout, so
+    # keep the original background instead of a studio composite.
+    if stats["shot_type"] == EXTERIOR and not stats["mask_ok"]:
+        stats["shot_type"] = INTERIOR
+        stats["studio_skipped"] = "mask quality"
 
     if stats["shot_type"] == INTERIOR:
         weights = np.ones(rgb.shape[:2], dtype=bool)
@@ -117,16 +167,16 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         if enhance:
             # A real interior is all "car"; an exterior close-up still has a
             # usable car mask, so the enhancement stays on the car.
-            if force_interior or not (raw_mask > 127).any():
+            if force_interior or not solid.any():
                 region = weights.astype(np.float32)
             else:
-                region = _firm_mask(raw_mask).astype(np.float32) / 255.0
+                region = (alpha if alpha is not None else _finish_mask(solid)).astype(np.float32) / 255.0
             corrected, info = enhance(corrected, region)
             stats.update(info)
         result = _fit_width(_to_image(corrected))
     else:
         if alpha is None:
-            alpha = _firm_mask(raw_mask)
+            alpha = _finish_mask(solid)
         weights = alpha >= 128
         balanced, corrected = _correct_lighting(rgb, weights)
         if enhance:
@@ -175,11 +225,42 @@ def _classify(mask):
     }
 
 
-def _firm_mask(raw_mask):
-    """Post-process, harden to fully opaque/transparent, then feather the
+def _firm_mask(raw_mask, rgb=None):
+    """Threshold (lower in the bottom band, so dark tyres survive), post-
+    process, drop ground shadow (if rgb is given), harden, then feather the
     edge 1-2 px *inwards* so no original background bleeds through."""
-    mask = post_process(raw_mask)
-    solid = mask >= 128
+    return _finish_mask(_solid_mask(raw_mask, rgb))
+
+
+def _solid_mask(raw_mask, rgb=None):
+    """Binary car mask before speck removal (what the quality gate judges)."""
+    solid = post_process(_threshold_mask(raw_mask)) >= 128
+    if rgb is not None:
+        solid = _remove_ground_shadow(solid, rgb)
+    return solid
+
+
+def _mask_quality(solid):
+    """Largest connected piece as a share of the whole mask, and its solidity
+    (area / convex-hull area). A clean car cutout is one solid blob."""
+    if not solid.any():
+        return {"mask_largest_frac": 0.0, "mask_solidity": 0.0, "mask_ok": False}
+    labels, n = ndimage.label(solid)
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+    largest = labels == sizes.argmax()
+    largest_frac = float(sizes.max() / solid.sum())
+    contours, _ = cv2.findContours(largest.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hull_area = cv2.contourArea(cv2.convexHull(np.vstack(contours)))
+    solidity = float(largest.sum() / hull_area) if hull_area > 0 else 0.0
+    return {
+        "mask_largest_frac": largest_frac,
+        "mask_solidity": solidity,
+        "mask_ok": largest_frac >= MIN_LARGEST_COMPONENT and solidity >= MIN_SOLIDITY,
+    }
+
+
+def _finish_mask(solid):
     # Drop stray specks: keep only pieces at least 2% the size of the largest.
     labels, n = ndimage.label(solid)
     if n > 1:
@@ -190,6 +271,83 @@ def _firm_mask(raw_mask):
     m = Image.fromarray(mask, "L").filter(ImageFilter.MinFilter(3))  # pull edge in 1 px
     m = m.filter(ImageFilter.GaussianBlur(1.0))  # ~1-2 px soft edge
     return np.asarray(m)
+
+
+def _band_start(fg):
+    """First row of the bottom BOTTOM_BAND of the foreground's bounding box."""
+    rows = np.where(fg.any(axis=1))[0]
+    if rows.size == 0:
+        return None
+    return int(rows[0] + (1.0 - BOTTOM_BAND) * (rows[-1] - rows[0]))
+
+
+def _threshold_mask(raw_mask):
+    """Binary mask: alpha >= 0.5, but >= 0.25 from the bottom band down,
+    where tyres in shadow get low confidence from the model."""
+    start = _band_start(raw_mask >= ALPHA_THRESHOLD)
+    thresh = np.full(raw_mask.shape, ALPHA_THRESHOLD, np.uint8)
+    if start is not None:
+        thresh[start:] = BOTTOM_ALPHA_THRESHOLD
+    return np.where(raw_mask >= thresh, 255, 0).astype(np.uint8)
+
+
+def _remove_ground_shadow(solid, rgb):
+    """Drop ground shadow that the model attached under the bumper.
+
+    In the bottom band, a pixel is shadow-like if it is dark (relative to the
+    lit ground), low-saturation and low-texture. Shadow-like regions are
+    removed only if they (a) touch the bottom edge of the mask or the image,
+    (b) continue as similar-coloured dark ground just outside the mask (so
+    black paint, which looks nothing like shadowed tarmac/sand, survives),
+    and (c) are not near tyres, which are dark but textured.
+    """
+    start = _band_start(solid)
+    if start is None:
+        return solid
+    h, w = solid.shape
+    band = np.zeros_like(solid)
+    band[start:] = True
+
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    L = lab[..., 0]
+    sat = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[..., 1]
+    mean = cv2.blur(L, (7, 7))
+    texture = np.sqrt(np.maximum(cv2.blur(L * L, (7, 7)) - mean * mean, 0))
+
+    ground = band & ~solid
+    if ground.sum() < 100:
+        return solid  # no visible ground to compare with
+    ground_l = float(np.median(L[ground]))
+    dark = L < SHADOW_DARK_FACTOR * ground_l
+
+    tyre = band & dark & (texture >= TYRE_MIN_TEXTURE)
+    tyre = cv2.dilate(tyre.astype(np.uint8),
+                      cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * TYRE_PROTECT_PX + 1,) * 2)) > 0
+
+    cand = solid & band & dark & (sat <= SHADOW_MAX_SAT) & (texture <= SHADOW_MAX_TEXTURE) & ~tyre
+    if not cand.any():
+        return solid
+    # The mask's bottom boundary: mask pixels with no mask directly below.
+    below = np.zeros_like(solid)
+    below[:-1] = solid[1:]
+    bottom_edge = solid & ~below
+    bottom_edge[-1] |= solid[-1]
+    # Dark ground just outside the mask = the shadow's continuation.
+    outside_dark = ~solid & band & dark
+
+    labels, n = ndimage.label(cand)
+    out = solid.copy()
+    for i in range(1, n + 1):
+        comp = labels == i
+        if not (comp & bottom_edge).any():
+            continue
+        ring = ndimage.binary_dilation(comp, iterations=6) & outside_dark
+        if ring.sum() < 20:
+            continue  # nothing shadow-like continues outside: keep it
+        delta = np.linalg.norm(lab[comp].mean(axis=0) - lab[ring].mean(axis=0))
+        if delta <= SHADOW_MAX_DELTA_E:
+            out &= ~comp
+    return out
 
 
 # --- colour --------------------------------------------------------------
@@ -345,23 +503,23 @@ def _add_shadow(bg, car_alpha, ground_y):
 
     # Contact shadow: starts at each column's bottom edge and falls off over a
     # few pixels; its strength drops as that edge rises above the ground line.
-    depth = max(3.0, body_w * 0.018)
+    depth = max(3.0, body_w * CONTACT_DEPTH)
     proximity = np.clip(1.0 - (ground_y - bottom) / max(1.0, 0.06 * car_h), 0.0, 1.0)
     proximity = np.where(body, proximity, 0.0)
     below = (ys - (bottom[None, :] - 2)) / depth
     contact = np.clip(1.0 - below, 0.0, 1.0) ** 2 * (below >= 0)
     contact = contact * proximity[None, :]
     contact_img = Image.fromarray((contact * 255).astype(np.uint8), "L")
-    contact_img = contact_img.filter(ImageFilter.GaussianBlur(max(1.0, body_w * 0.004)))
-    contact = np.asarray(contact_img, dtype=np.float32) / 255.0 * 0.62
+    contact_img = contact_img.filter(ImageFilter.GaussianBlur(max(1.0, body_w * CONTACT_BLUR)))
+    contact = np.asarray(contact_img, dtype=np.float32) / 255.0 * CONTACT_OPACITY
 
     # Ambient shadow: wide soft ellipse on the ground line.
     cx = (left + right) / 2
-    ew, eh = body_w * 0.53, max(2.0, body_w * 0.045)
+    ew, eh = body_w * 0.53, max(2.0, body_w * AMBIENT_HEIGHT)
     amb_img = Image.new("L", (w, h), 0)
     ImageDraw.Draw(amb_img).ellipse((cx - ew, ground_y - eh, cx + ew, ground_y + eh), fill=255)
-    amb_img = amb_img.filter(ImageFilter.GaussianBlur(max(1.0, body_w * 0.03)))
-    ambient = np.asarray(amb_img, dtype=np.float32) / 255.0 * 0.30
+    amb_img = amb_img.filter(ImageFilter.GaussianBlur(max(1.0, body_w * AMBIENT_BLUR)))
+    ambient = np.asarray(amb_img, dtype=np.float32) / 255.0 * AMBIENT_OPACITY
 
     mask = 1.0 - (1.0 - contact) * (1.0 - ambient)
     arr = np.asarray(bg, dtype=np.float32) * (1.0 - mask[..., None])

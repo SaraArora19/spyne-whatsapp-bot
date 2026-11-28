@@ -78,12 +78,16 @@ def main():
         done += 1
         _save_before(src, stem + "_before.jpg")
         if info.get("gemini_shot_type"):
-            save_debug_boxes(src, info.get("issues"), stem + "_boxes.jpg")
+            save_debug_boxes(src, info.get("issues"), stem + "_boxes.jpg", info.get("rotation", 0))
         with open(stem + "_after.txt", "w", encoding="utf-8") as f:
             f.write(caption + "\n")
         print(f"{prefix} -> {output_path or '(no image: not a car)'}")
         print(f"    gemini={info.get('gemini_shot_type') or 'unavailable'} "
+              f"rotation={info.get('rotation', 0)} "
               f"pipeline={info.get('pipeline_shot_type', '-')} "
+              f"mask: largest={info.get('mask_largest_frac', 0):.0%} "
+              f"solidity={info.get('mask_solidity', 0):.2f}"
+              f"{' (studio skipped: ' + info['studio_skipped'] + ')' if info.get('studio_skipped') else ''} "
               f"scratches_filled={info.get('scratches_filled', 0)}")
         for n, (issue, fix) in enumerate(zip(info.get("issues", []), info.get("fixes", [])), 1):
             print(f"    fix {n}: {issue['type']} {issue['box_2d']} -> {fix['result']}")
