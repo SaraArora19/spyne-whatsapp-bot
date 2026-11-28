@@ -1,7 +1,7 @@
 import os
 import time
 
-from pipeline import process_image
+from refurb import RefurbError, make_target_image
 
 SAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
 OUT_DIR = os.path.join(SAMPLES_DIR, "out")
@@ -20,20 +20,30 @@ def main():
         return
 
     total = 0.0
+    done = 0
     for name in files:
         src = os.path.join(SAMPLES_DIR, name)
-        dst = os.path.join(OUT_DIR, os.path.splitext(name)[0] + ".jpg")
+        dst = os.path.join(OUT_DIR, os.path.splitext(name)[0] + "_target.jpg")
         start = time.perf_counter()
         try:
-            process_image(src, dst)
+            output_path, caption = make_target_image(src, dst)
+        except RefurbError as exc:
+            print(f"{name}: FAILED ({exc})\n")
+            continue
         except Exception as exc:
-            print(f"{name}: FAILED ({exc})")
+            print(f"{name}: FAILED (unexpected {type(exc).__name__}: {exc})\n")
             continue
         elapsed = time.perf_counter() - start
         total += elapsed
-        print(f"{name}: {elapsed:.2f}s -> {dst}")
+        done += 1
 
-    print(f"Processed {len(files)} image(s) in {total:.2f}s")
+        # Keep the caption next to the image for review.
+        with open(os.path.splitext(dst)[0] + ".txt", "w", encoding="utf-8") as f:
+            f.write(caption + "\n")
+        print(f"{name}: {elapsed:.2f}s -> {output_path or '(no image: not a car)'}")
+        print("    " + caption.replace("\n", "\n    ") + "\n")
+
+    print(f"Processed {done}/{len(files)} image(s) in {total:.2f}s")
 
 
 if __name__ == "__main__":

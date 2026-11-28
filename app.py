@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from flask import Flask, request
 from twilio.twiml.messaging_response import MessagingResponse
 
-from pipeline import process_image
+from refurb import RefurbError, make_target_image
 
 load_dotenv()
 
@@ -52,9 +52,14 @@ def whatsapp():
 
     if num_media > 0 and media_url and content_type.startswith("image/"):
         input_path = download_media(media_url, content_type)
-        output_path = process_image(input_path)
-        msg = resp.message("Here's your photo")
-        msg.media(public_url(output_path))
+        try:
+            output_path, caption = make_target_image(input_path)
+        except RefurbError as exc:
+            resp.message(f"Sorry, something went wrong: {exc}")
+        else:
+            msg = resp.message(caption)
+            if output_path:
+                msg.media(public_url(output_path))
     else:
         resp.message("Please send a photo of a vehicle.")
 
