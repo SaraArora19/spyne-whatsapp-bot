@@ -30,6 +30,11 @@ REMBG_MODEL = "isnet-general-use"
 BOTTOM_BAND = 0.30  # bottom 30% of the car: lower alpha threshold (dark tyres)
 ALPHA_THRESHOLD = 128  # 0.5
 BOTTOM_ALPHA_THRESHOLD = 64  # 0.25
+# Edge recovery (bright, reflective edges the model shaves off).
+EDGE_BAND_PX = 10  # within this distance of the boundary...
+EDGE_ALPHA_THRESHOLD = 77  # ...accept alpha >= 0.3
+EDGE_GROW_PX = 3  # colour-checked growth, at most this many px
+EDGE_COLOUR_WINDOW = 15  # px window for the local car / background colour
 # Ground-shadow removal inside the bottom band.
 SHADOW_DARK_FACTOR = 0.75  # darker than 75% of the lit ground's brightness
 SHADOW_MAX_SAT = 110  # HSV S (0..255); shadow on ground is greyish/dull
@@ -236,7 +241,49 @@ def _solid_mask(raw_mask, rgb=None):
     """Binary car mask before speck removal (what the quality gate judges)."""
     solid = post_process(_threshold_mask(raw_mask)) >= 128
     if rgb is not None:
+        solid = _recover_edges(solid, raw_mask, rgb)
         solid = _remove_ground_shadow(solid, rgb)
+    return solid
+
+
+def _disk(radius):
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+
+
+def _recover_edges(solid, raw_mask, rgb):
+    """Put back thin bright/reflective edges (chrome, headlight rims, lit
+    bumper lips) that the model or the hardening shaved off.
+
+    1. Within EDGE_BAND_PX of the boundary, accept alpha >= EDGE_ALPHA_THRESHOLD.
+    2. Grow the mask by up to EDGE_GROW_PX, adding a ring pixel only if its
+       colour is closer to the car pixels around it than to the background
+       around it, so no halo of ground/background is added.
+    """
+    if not solid.any():
+        return solid
+    m = solid.astype(np.uint8)
+    near = cv2.dilate(m, _disk(EDGE_BAND_PX)) > 0
+    solid = solid | (near & (raw_mask >= EDGE_ALPHA_THRESHOLD))
+
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    k = (EDGE_COLOUR_WINDOW, EDGE_COLOUR_WINDOW)
+    for _ in range(EDGE_GROW_PX):  # one pixel at a time, re-judged each step
+        inside = solid.astype(np.float32)
+        outside = (~solid).astype(np.float32)
+        w_in = cv2.blur(inside, k)
+        w_out = cv2.blur(outside, k)
+        ring = (cv2.dilate(solid.astype(np.uint8), _disk(1)) > 0) & ~solid
+        ring &= (w_in > 0.05) & (w_out > 0.05)
+        if not ring.any():
+            break
+        mean_in = cv2.blur(lab * inside[..., None], k) / np.maximum(w_in, 1e-6)[..., None]
+        mean_out = cv2.blur(lab * outside[..., None], k) / np.maximum(w_out, 1e-6)[..., None]
+        d_in = np.linalg.norm(lab - mean_in, axis=2)
+        d_out = np.linalg.norm(lab - mean_out, axis=2)
+        add = ring & (d_in < d_out)
+        if not add.any():
+            break
+        solid = solid | add
     return solid
 
 
