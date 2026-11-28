@@ -1,11 +1,13 @@
 """Car listing photo pipeline.
 
 Exterior shots: cutout -> gentle lighting correction -> studio background
-with a grounded shadow. Interior / close-up shots: gentle lighting
-correction on the original photo, cropped to 4:3.
+with a grounded shadow, 4:3. Interior / close-up shots (and exteriors cut
+off on 2+ sides): gentle lighting correction on the original photo, original
+background and aspect ratio kept, nothing cropped.
 
-The car itself is never retouched: no smoothing, no inpainting, no local
-edits. Paint colour, dents and scratches stay exactly as photographed.
+This module itself never retouches the car: no smoothing, no inpainting, no
+local edits. Retouching only happens through the optional `enhance` hook
+(used by refurb.py for reconditioning target previews).
 """
 
 import os
@@ -47,6 +49,9 @@ MAX_COVERAGE = 0.70
 # model picked out one object (a seat, a mirror) in an interior/detail shot.
 MIN_COVERAGE = 0.15
 MAX_SEMI_TRANSPARENT = 0.25
+# Exterior shots get the studio background only if the car touches at most
+# this many image edges.
+MAX_STUDIO_BORDERS = 1
 
 EXTERIOR = "exterior"
 INTERIOR = "interior/close-up"
@@ -57,17 +62,37 @@ def process_image(input_path, output_path=None):
     return process_image_with_stats(input_path, output_path)[0]
 
 
-def process_image_with_stats(input_path, output_path=None):
+def load_image(path):
+    """Open an image upright: EXIF orientation applied immediately, RGB.
+    Every image the bot reads goes through here, so pixel coordinates
+    (e.g. Gemini's boxes) always refer to the upright image."""
+    return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+
+
+def process_image_with_stats(input_path, output_path=None, enhance=None,
+                             force_interior=False, force_exterior=False):
     """Like process_image, but also returns a stats dict:
     shot_type, borders_touched, cut_at_bottom, coverage, semi_transparent,
     and mean HSV saturation of the car pixels: sat_before (original),
-    sat_after_wb (after white balance), sat_after (after exposure too)."""
+    sat_after_wb (after white balance), sat_after (after exposure too).
+
+    enhance: optional fn(rgb float HxWx3 in [0,1], alpha float HxW in [0,1])
+        -> (rgb, info dict). Called after the lighting correction with the
+        car mask (all ones for interior/close-up shots); info is merged into
+        the stats. Used by the reconditioning "detailing" step.
+    force_interior: skip background replacement regardless of the mask
+        check (e.g. when a vision model already said it's an interior).
+    force_exterior: the vision model said exterior, so skip the coverage /
+        semi-transparency checks. The studio background is applied if the car
+        touches at most MAX_STUDIO_BORDERS image edges; otherwise (or with no
+        car mask) the original background is kept, with the enhancement
+        still limited to the car mask.
+    """
     if output_path is None:
         stem = os.path.splitext(input_path)[0]
         output_path = f"{stem}_processed.jpg"
 
-    img = Image.open(input_path)
-    img = ImageOps.exif_transpose(img).convert("RGB")
+    img = load_image(input_path)
     img.thumbnail((MAX_INPUT_SIDE, MAX_INPUT_SIDE), Image.LANCZOS)
     rgb = np.asarray(img).astype(np.float32) / 255.0
 
@@ -75,15 +100,38 @@ def process_image_with_stats(input_path, output_path=None):
     # then get rembg's own post_process (identical to post_process_mask=True).
     raw_mask = np.asarray(remove(img, session=SESSION, only_mask=True).convert("L"))
     stats = _classify(raw_mask)
+    alpha = None
+    if force_interior:
+        stats["shot_type"] = INTERIOR
+    elif force_exterior:
+        # Studio background only if the car is cut off on at most one side
+        # (usually the bottom). Cut off on 2+ sides, a studio cutout would
+        # float with straight cut edges, so keep the original background.
+        alpha = _firm_mask(raw_mask)
+        studio = (alpha >= 128).any() and stats["borders_touched"] <= MAX_STUDIO_BORDERS
+        stats["shot_type"] = EXTERIOR if studio else INTERIOR
 
     if stats["shot_type"] == INTERIOR:
         weights = np.ones(rgb.shape[:2], dtype=bool)
         balanced, corrected = _correct_lighting(rgb, weights)
-        result = _crop_4_3(_to_image(corrected))
+        if enhance:
+            # A real interior is all "car"; an exterior close-up still has a
+            # usable car mask, so the enhancement stays on the car.
+            if force_interior or not (raw_mask > 127).any():
+                region = weights.astype(np.float32)
+            else:
+                region = _firm_mask(raw_mask).astype(np.float32) / 255.0
+            corrected, info = enhance(corrected, region)
+            stats.update(info)
+        result = _fit_width(_to_image(corrected))
     else:
-        alpha = _firm_mask(raw_mask)
+        if alpha is None:
+            alpha = _firm_mask(raw_mask)
         weights = alpha >= 128
         balanced, corrected = _correct_lighting(rgb, weights)
+        if enhance:
+            corrected, info = enhance(corrected, alpha.astype(np.float32) / 255.0)
+            stats.update(info)
         cutout = _to_image(corrected).convert("RGBA")
         cutout.putalpha(Image.fromarray(alpha, "L"))
         car, solid_bottom = _crop_to_subject(cutout)
@@ -190,16 +238,12 @@ def _to_image(rgb):
 # --- layout --------------------------------------------------------------
 
 
-def _crop_4_3(img):
+def _fit_width(img):
+    """Keep the original framing and aspect ratio (nothing cropped); only
+    scale down to MAX_WIDTH if wider. Never upscales."""
     w, h = img.size
-    if w / h > ASPECT:
-        nw, nh = int(round(h * ASPECT)), h
-    else:
-        nw, nh = w, int(round(w / ASPECT))
-    left, top = (w - nw) // 2, (h - nh) // 2
-    img = img.crop((left, top, left + nw, top + nh))
-    if nw > MAX_WIDTH:
-        img = img.resize((MAX_WIDTH, int(round(MAX_WIDTH / ASPECT))), Image.LANCZOS)
+    if w > MAX_WIDTH:
+        img = img.resize((MAX_WIDTH, max(1, round(h * MAX_WIDTH / w))), Image.LANCZOS)
     return img
 
 

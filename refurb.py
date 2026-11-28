@@ -2,13 +2,23 @@
 
 make_target_image(input_path) -> (output_path, caption)
 
+"Gemini locates, OpenCV fixes":
+
 1. A Gemini vision model classifies the photo (exterior / interior / not_car)
-   and lists visible cosmetic issues as strict JSON.
-2. For car photos, Gemini's image model renders the same car as it should
-   look after reconditioning.
-3. Exterior results go through pipeline.process_image for the studio
-   background and shadow; interiors keep their (edited) background.
-4. A small "Target preview" label is stamped in the bottom-right corner.
+   and lists visible cosmetic issues with a type, severity and box_2d
+   ([ymin, xmin, ymax, xmax], 0-1000) as strict JSON.
+2. Targeted OpenCV fixes run only inside each (padded, feathered) box and
+   the car mask (targeted_fixes.py): scratches/scuffs inpainted, muddy
+   tyres evened out, dirty paint smoothed and matched to clean paint.
+   Dents and broken parts are never edited; the caption says "needs repair".
+3. The general detailing pass (detailing.py) runs inside the car mask.
+4. pipeline.py applies the studio background and shadow to exteriors where
+   the car touches at most one image edge; exteriors cut off on 2+ sides and
+   interiors keep their background and their original aspect ratio (no crop).
+5. A small "Target preview" label is stamped in the bottom-right corner.
+
+If the analysis fails, step 2 is skipped (detailing only) and the pipeline's
+own mask check decides exterior vs close-up.
 
 Uses the Gemini Interactions REST API (checked against the docs at
 aistudio.google.com/docs, API revision 2026-05-20) via `requests`.
@@ -21,11 +31,14 @@ import os
 import re
 import time
 
+import numpy as np
 import requests
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 
-from pipeline import process_image
+from detailing import detail
+from pipeline import load_image, process_image_with_stats
+from targeted_fixes import EDITABLE, apply_fixes
 
 load_dotenv()
 
@@ -36,27 +49,30 @@ API_REVISION = "2026-05-20"
 # Analysis models, tried in order. gemini-3.5-flash-lite: stable, light,
 # image input + structured outputs. gemini-4-hydrogen: fallback.
 VISION_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
-# Image editing: stable Nano Banana 2. ("gemini-nano-banana-2.1" is newer but
-# still marked "New", not stable.)
-IMAGE_MODELS = ["gemini-3.1-flash-image"]
 
 ANALYSIS_TIMEOUT = 60
-EDIT_TIMEOUT = 180
+# Fine-scratch inpainting in the detailing step. Off by default: it is
+# conservative, but it does alter pixels on the paint.
+SCRATCH_REDUCTION = False
 
 # Retry policy for overload (503) / rate limit (429).
 BACKOFF_503 = [2, 4, 8]  # seconds before retry 1, 2, 3
 DEFAULT_429_WAIT = 15  # if the error doesn't say how long to wait
 MAX_429_WAIT = 90  # never block longer than this on one wait
 RETRYABLE = {429, 500, 502, 503, 504}
-MAX_WIDTH = 1600
 LABEL_TEXT = "Target preview"
 NOT_CAR_MESSAGE = (
     "This doesn't look like a car photo. Please send a photo of the car "
     "(exterior or interior)."
 )
-# Aspect ratios the image model accepts; we pick the closest to the input so
-# the framing is kept.
-ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]
+
+ISSUE_TYPES = ["scratch", "scuff", "dirt_paint", "mud_tyre_wheel", "dent", "broken_part"]
+ISSUE_LABELS = {
+    "scratch": "Scratch", "scuff": "Scuff", "dirt_paint": "Dirt",
+    "mud_tyre_wheel": "Mud on tyre/wheel", "dent": "Dent", "broken_part": "Broken part",
+}
+BOX_PAD = 0.10  # pad each box by 10% of its size on every side
+MIN_BOX_SIZE = 5  # in 0-1000 units; smaller boxes are discarded
 
 ANALYSIS_SCHEMA = {
     "type": "object",
@@ -73,11 +89,19 @@ ANALYSIS_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "issue": {"type": "string", "description": "e.g. dent, scratch, faded paint, cracked tail light, stained seat"},
-                    "location": {"type": "string", "description": "e.g. rear bumper, left side"},
+                    "type": {"type": "string", "enum": ISSUE_TYPES},
+                    "location": {"type": "string", "description": "e.g. rear bumper, left front door"},
                     "severity": {"type": "string", "enum": ["minor", "moderate", "severe"]},
+                    "box_2d": {
+                        "type": "array",
+                        "description": "[ymin, xmin, ymax, xmax], integers normalised to 0-1000, "
+                        "tightly around this one issue.",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
                 },
-                "required": ["issue", "location", "severity"],
+                "required": ["type", "location", "severity", "box_2d"],
             },
         },
     },
@@ -85,24 +109,22 @@ ANALYSIS_SCHEMA = {
 }
 
 ANALYSIS_PROMPT = """You are inspecting a used-car photo for a dealer's reconditioning team.
-Classify the shot and list every VISIBLE cosmetic issue on the car: dents, scratches,
-scuffs, chips, faded/oxidised or uneven paint, curb-rashed or dirty wheels, worn or dirty
-tyres, dirty or cracked glass, broken/cracked/foggy lights, damaged trim, dirt, and for
-interiors stains, wear, tears or dirt on upholstery, dashboard and carpets.
-Only report what you can actually see. Do not guess hidden damage. No cost estimates.
-Reflections of the sky or surroundings on paint are NOT issues."""
+Classify the shot, then list every VISIBLE cosmetic issue with a tight bounding box.
 
-EDIT_PROMPT = """Edit this photo to show this exact car as it should look after professional
-reconditioning. Photorealistic, like a real photograph of the same car, not a render.
+Issue types:
+- scratch: thin line marks in the paint or clear coat
+- scuff: rubbed / abraded patch of paint or plastic
+- dirt_paint: dust, dirt, water spots or droppings on paint (for interiors: stains or
+  dirt on seats, dashboard, carpets)
+- mud_tyre_wheel: mud or dirt on tyres or wheels
+- dent: deformed panel
+- broken_part: cracked, broken or missing light, mirror, bumper, trim, glass (for
+  interiors: tears, cracks, broken parts)
 
-Repair: {fixes}
-Also: repair any visible dents and scratches, restore the paint to an even factory finish,
-clean the wheels, tyres, glass, trim{interior_extra}, and fix any broken or cracked lights.
-
-Keep EXACTLY the same: car, make, model, trim level, body colour, wheels design, badges,
-number plate, camera angle, perspective, framing and crop. Do not add accessories, do not
-change the car's design, do not change the background composition, and do not zoom,
-rotate or reframe."""
+box_2d is [ymin, xmin, ymax, xmax] with integer coordinates normalised to 0-1000
+(0,0 = top-left of the image). One box per issue; box the damaged area tightly, not
+the whole panel. Only report what you can actually see. Do not guess hidden damage.
+Reflections of the sky or surroundings on paint are NOT issues. No cost estimates."""
 
 
 class RefurbError(Exception):
@@ -114,39 +136,134 @@ def make_target_image(input_path, output_path=None):
 
     By default the result is written next to the input as <name>_target.jpg.
     """
-    if not GEMINI_API_KEY:
-        raise RefurbError("Image service is not configured (GEMINI_API_KEY missing).")
+    output_path, caption, _ = make_target_image_with_info(input_path, output_path)
+    return output_path, caption
 
-    img = ImageOps.exif_transpose(Image.open(input_path)).convert("RGB")
-    jpeg = _to_jpeg_bytes(img)
+
+def make_target_image_with_info(input_path, output_path=None, scratch_reduction=None):
+    """Like make_target_image, plus an info dict for review:
+    gemini_shot_type (None if analysis was unavailable), pipeline_shot_type,
+    issues (validated, with normalised "box_2d"), fixes (what each targeted
+    fix did) and scratches_filled (generic detailing scratch pass)."""
+    if scratch_reduction is None:
+        scratch_reduction = SCRATCH_REDUCTION
 
     try:
-        analysis = _analyse(jpeg)
+        if not GEMINI_API_KEY:
+            raise RefurbError("GEMINI_API_KEY is not set")
+        img = load_image(input_path)  # EXIF-corrected: boxes refer to this
+        analysis = _analyse(_to_jpeg_bytes(img))
         shot_type, issues = analysis["shot_type"], analysis["issues"]
+        gemini_shot = shot_type
     except RefurbError as exc:
-        # Don't fail the job: generic repair instructions, assume exterior.
+        # Don't fail the job: detailing only, caption says no issue list.
         print(f"[refurb] analysis unavailable, continuing without it: {exc}")
-        shot_type, issues = "exterior", None
+        shot_type, issues, gemini_shot = None, None, None
     if shot_type == "not_car":
-        return None, NOT_CAR_MESSAGE
-
-    edited = _edit(jpeg, img.size, shot_type, issues)
+        return None, NOT_CAR_MESSAGE, {"gemini_shot_type": "not_car", "issues": issues or []}
 
     if output_path is None:
         output_path = f"{os.path.splitext(input_path)[0]}_target.jpg"
-    if shot_type == "exterior":
-        edited_path = f"{os.path.splitext(output_path)[0]}_edited.png"
-        edited.save(edited_path)
-        process_image(edited_path, output_path)
-        result = Image.open(output_path).convert("RGB")
-    else:
-        result = edited
-        if result.width > MAX_WIDTH:
-            h = round(result.height * MAX_WIDTH / result.width)
-            result = result.resize((MAX_WIDTH, h), Image.LANCZOS)
 
-    _add_label(result).save(output_path, "JPEG", quality=92, optimize=True)
-    return output_path, _caption(issues)
+    fixes_log = []
+
+    def enhance(rgb, alpha):
+        info = {}
+        if issues:
+            h, w = alpha.shape  # boxes are normalised, so any scale works
+            located = []
+            for issue in issues:
+                located.append({**issue, "box": box_to_pixels(issue["box_2d"], w, h)})
+            rgb, applied = apply_fixes(rgb, alpha, located)
+            fixes_log.extend(applied)
+        # Generic scratch pass is for paint; upholstery texture would trigger it.
+        rgb, detail_info = detail(rgb, alpha,
+                                  scratch_reduction=scratch_reduction and shot_type != "interior")
+        info.update(detail_info)
+        return rgb, info
+
+    # Gemini's shot type wins: exteriors get the studio background if the car
+    # touches at most one edge, interiors never do. Without analysis the
+    # pipeline's mask check decides.
+    _, stats = process_image_with_stats(
+        input_path, output_path, enhance=enhance,
+        force_interior=(shot_type == "interior"), force_exterior=(shot_type == "exterior"),
+    )
+    _add_label(load_image(output_path)).save(output_path, "JPEG", quality=92, optimize=True)
+
+    info = {
+        "gemini_shot_type": gemini_shot,
+        "pipeline_shot_type": stats["shot_type"],
+        "issues": issues or [],
+        "fixes": fixes_log,
+        "scratches_filled": stats.get("scratches_filled", 0),
+    }
+    return output_path, _caption(issues), info
+
+
+def box_to_pixels(box_2d, width, height, pad=BOX_PAD):
+    """[ymin, xmin, ymax, xmax] in 0-1000 -> padded pixel box (x0, y0, x1, y1)
+    on an image of the given size, clamped to the image."""
+    ymin, xmin, ymax, xmax = box_2d
+    bw, bh = xmax - xmin, ymax - ymin
+    xmin, xmax = xmin - pad * bw, xmax + pad * bw
+    ymin, ymax = ymin - pad * bh, ymax + pad * bh
+    x0 = int(np.floor(max(0.0, xmin) / 1000 * width))
+    y0 = int(np.floor(max(0.0, ymin) / 1000 * height))
+    x1 = int(np.ceil(min(1000.0, xmax) / 1000 * width))
+    y1 = int(np.ceil(min(1000.0, ymax) / 1000 * height))
+    return x0, y0, max(x1, x0 + 1), max(y1, y0 + 1)
+
+
+def _validate_box(box):
+    """Return [ymin, xmin, ymax, xmax] as ints in 0-1000, or None if unusable."""
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        vals = [float(v) for v in box]
+    except (TypeError, ValueError):
+        return None
+    if any(not np.isfinite(v) for v in vals):
+        return None
+    ymin, xmin, ymax, xmax = (int(round(min(1000.0, max(0.0, v)))) for v in vals)
+    if ymax - ymin < MIN_BOX_SIZE or xmax - xmin < MIN_BOX_SIZE:
+        return None
+    return [ymin, xmin, ymax, xmax]
+
+
+BOX_COLOURS = {
+    "scratch": (230, 40, 40), "scuff": (255, 140, 0), "dirt_paint": (200, 170, 0),
+    "mud_tyre_wheel": (150, 90, 40), "dent": (40, 120, 255), "broken_part": (170, 40, 200),
+}
+
+
+def save_debug_boxes(input_path, issues, path):
+    """Draw Gemini's boxes (solid) and the padded fix region (thin) with
+    "type severity" labels on the EXIF-corrected original."""
+    img = load_image(input_path)
+    w, h = img.size
+    draw = ImageDraw.Draw(img)
+    size = max(12, round(w * 0.018))
+    try:
+        font = ImageFont.load_default(size=size)
+    except TypeError:
+        font = ImageFont.load_default()
+    thick = max(2, round(w / 400))
+    for n, issue in enumerate(issues or [], 1):
+        colour = BOX_COLOURS.get(issue["type"], (255, 255, 255))
+        ymin, xmin, ymax, xmax = issue["box_2d"]
+        raw = (xmin / 1000 * w, ymin / 1000 * h, xmax / 1000 * w, ymax / 1000 * h)
+        draw.rectangle(box_to_pixels(issue["box_2d"], w, h), outline=colour, width=1)
+        draw.rectangle(raw, outline=colour, width=thick)
+        label = f"{n}. {issue['type']} {issue['severity']}".strip()
+        l, t, r, b = draw.textbbox((0, 0), label, font=font)
+        tx, ty = raw[0], max(0, raw[1] - (b - t) - 6)
+        draw.rectangle((tx, ty, tx + r - l + 6, ty + b - t + 6), fill=colour)
+        draw.text((tx + 3 - l, ty + 3 - t), label, font=font, fill=(255, 255, 255))
+    if not issues:
+        draw.text((10, 10), "no issues located", font=font, fill=(255, 0, 0))
+    img.save(path, "JPEG", quality=90)
+    return path
 
 
 # --- Gemini calls -----------------------------------------------------------
@@ -176,47 +293,21 @@ def _analyse(jpeg):
         raise RefurbError("Couldn't analyse the photo (unexpected response). Please try again.")
     issues = []
     for item in result.get("issues") or []:
-        if isinstance(item, dict) and item.get("issue"):
-            issues.append({
-                "issue": str(item.get("issue", "")).strip(),
-                "location": str(item.get("location", "")).strip(),
-                "severity": str(item.get("severity", "")).strip(),
-            })
+        if not isinstance(item, dict) or item.get("type") not in ISSUE_TYPES:
+            print(f"[refurb] dropping issue with unknown type: {item!r}")
+            continue
+        box = _validate_box(item.get("box_2d"))
+        if box is None:
+            print(f"[refurb] dropping issue with invalid box: {item!r}")
+            continue
+        severity = str(item.get("severity", "")).strip()
+        issues.append({
+            "type": item["type"],
+            "location": str(item.get("location", "")).strip(),
+            "severity": severity if severity in ("minor", "moderate", "severe") else "",
+            "box_2d": box,
+        })
     return {"shot_type": shot_type, "issues": issues}
-
-
-def _edit(jpeg, size, shot_type, issues):
-    fixes = "; ".join(
-        f"{i['issue']} on {i['location']}" if i["location"] else i["issue"]
-        for i in issues or []
-    ) or "no specific issues listed; do a general reconditioning clean-up"
-    prompt = EDIT_PROMPT.format(
-        fixes=fixes,
-        interior_extra=", upholstery, carpets and dashboard" if shot_type == "interior" else "",
-    )
-    body = {
-        "input": [
-            {"type": "text", "text": prompt},
-            {"type": "image", "mime_type": "image/jpeg", "data": _b64(jpeg)},
-        ],
-        "response_format": {
-            "type": "image",
-            "mime_type": "image/png",
-            "aspect_ratio": _closest_aspect(*size),
-            "image_size": "2K",
-        },
-    }
-    data = _call(IMAGE_MODELS, body, EDIT_TIMEOUT, "generate the target image")
-    raw = _output_image(data)
-    if raw is None:
-        raise RefurbError(
-            "The image service didn't return an image (it may have declined this photo). "
-            "Please try another photo."
-        )
-    try:
-        return Image.open(io.BytesIO(raw)).convert("RGB")
-    except Exception:
-        raise RefurbError("The image service returned an unreadable image. Please try again.")
 
 
 def _call(models, body, timeout, action):
@@ -352,16 +443,6 @@ def _output_text(data):
     return "".join(texts) or None
 
 
-def _output_image(data):
-    out = data.get("output_image")
-    if isinstance(out, dict) and out.get("data"):
-        return base64.b64decode(out["data"])
-    for b in _content_blocks(data):
-        if b.get("type") == "image" and b.get("data"):
-            return base64.b64decode(b["data"])
-    return None
-
-
 # --- helpers ----------------------------------------------------------------
 
 
@@ -375,16 +456,6 @@ def _to_jpeg_bytes(img, max_side=2048):
 
 def _b64(raw):
     return base64.b64encode(raw).decode("ascii")
-
-
-def _closest_aspect(w, h):
-    target = w / h
-
-    def ratio(s):
-        a, b = s.split(":")
-        return int(a) / int(b)
-
-    return min(ASPECT_RATIOS, key=lambda s: abs(ratio(s) - target))
 
 
 def _add_label(img):
@@ -411,15 +482,16 @@ def _add_label(img):
 def _caption(issues, limit=1500):
     if issues is None:  # analysis step failed
         return (
-            "Target preview. Issue list unavailable (the inspection service was busy), "
-            "so this shows a general reconditioning. Please inspect the car manually."
+            "Target preview. Issue list unavailable (the inspection service didn't "
+            "respond). Please inspect the car manually."
         )
     if not issues:
         return "Target preview. No visible cosmetic issues found."
     lines = ["Target preview. To reach this, fix:"]
     for i in issues:
-        where = f" ({i['location']})" if i["location"] else ""
+        where = f", {i['location']}" if i["location"] else ""
         sev = f" [{i['severity']}]" if i["severity"] else ""
-        lines.append(f"- {i['issue'].capitalize()}{where}{sev}")
+        repair = "" if i["type"] in EDITABLE else ": needs repair (not shown fixed)"
+        lines.append(f"- {ISSUE_LABELS.get(i['type'], i['type'])}{where}{sev}{repair}")
     text = "\n".join(lines)
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."  # WhatsApp body limit

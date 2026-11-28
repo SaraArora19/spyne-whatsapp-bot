@@ -1,24 +1,36 @@
 """Run make_target_image on every image in a folder.
 
-Usage: python test_pipeline.py [folder]   (default: samples/)
-Results go to <folder>/out/.
+Usage: python test_pipeline.py [folder] [--scratches]   (default: samples/)
+Writes before/after pairs to <folder>/out/:
+  <name>_before.jpg  the original photo (orientation fixed)
+  <name>_after.jpg   the target preview
+  <name>_after.txt   the caption
+  <name>_boxes.jpg   Gemini's boxes and labels on the original (thick = Gemini's
+                     box, thin = padded region the fix works in)
 """
 
 import argparse
 import os
 import time
 
-from refurb import RefurbError, make_target_image
+from PIL import Image
+
+import refurb
+from pipeline import load_image
+from refurb import RefurbError, make_target_image_with_info, save_debug_boxes
 
 DEFAULT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-DELAY_BETWEEN_IMAGES = 15  # seconds; keeps us under the free-tier 5 requests/minute
+DELAY_BETWEEN_IMAGES = 15  # seconds; keeps Gemini calls under the free-tier 5/minute
+MAX_BEFORE_WIDTH = 1600
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("folder", nargs="?", default=DEFAULT_DIR, help="folder of images")
-    folder = os.path.abspath(parser.parse_args().folder)
+    parser.add_argument("--scratches", action="store_true", help="enable fine-scratch reduction")
+    args = parser.parse_args()
+    folder = os.path.abspath(args.folder)
     if not os.path.isdir(folder):
         parser.error(f"not a folder: {folder}")
 
@@ -33,43 +45,62 @@ def main():
         print(f"No images found in {folder}")
         return
 
-    processing = 0.0  # time spent on images, successes and failures alike
+    # Only the Gemini analysis is rate limited; skip the wait without a key.
+    delay = DELAY_BETWEEN_IMAGES if refurb.GEMINI_API_KEY else 0
+    processing = 0.0
     wall_start = time.perf_counter()
     done = 0
     for n, name in enumerate(files):
-        if n:
-            print(f"(waiting {DELAY_BETWEEN_IMAGES}s for the rate limit)")
-            time.sleep(DELAY_BETWEEN_IMAGES)
+        if n and delay:
+            print(f"(waiting {delay}s for the rate limit)")
+            time.sleep(delay)
 
         src = os.path.join(folder, name)
-        dst = os.path.join(out_dir, os.path.splitext(name)[0] + "_target.jpg")
+        stem = os.path.join(out_dir, os.path.splitext(name)[0])
         start = time.perf_counter()
         try:
-            output_path, caption = make_target_image(src, dst)
+            output_path, caption, info = make_target_image_with_info(
+                src, stem + "_after.jpg", scratch_reduction=args.scratches
+            )
         except RefurbError as exc:
-            result = f"FAILED ({exc})"
+            output_path, error = None, f"FAILED ({exc})"
         except Exception as exc:
-            result = f"FAILED (unexpected {type(exc).__name__}: {exc})"
+            output_path, error = None, f"FAILED (unexpected {type(exc).__name__}: {exc})"
         else:
-            done += 1
-            result = None
+            error = None
         elapsed = time.perf_counter() - start
         processing += elapsed
+        prefix = f"[{n + 1}/{len(files)}] {name}: {elapsed:.2f}s"
 
-        if result:
-            print(f"[{n + 1}/{len(files)}] {name}: {elapsed:.2f}s  {result}\n")
+        if error:
+            print(f"{prefix}  {error}\n")
             continue
-        # Keep the caption next to the image for review.
-        with open(os.path.splitext(dst)[0] + ".txt", "w", encoding="utf-8") as f:
+        done += 1
+        _save_before(src, stem + "_before.jpg")
+        if info.get("gemini_shot_type"):
+            save_debug_boxes(src, info.get("issues"), stem + "_boxes.jpg")
+        with open(stem + "_after.txt", "w", encoding="utf-8") as f:
             f.write(caption + "\n")
-        print(f"[{n + 1}/{len(files)}] {name}: {elapsed:.2f}s -> "
-              f"{output_path or '(no image: not a car)'}")
+        print(f"{prefix} -> {output_path or '(no image: not a car)'}")
+        print(f"    gemini={info.get('gemini_shot_type') or 'unavailable'} "
+              f"pipeline={info.get('pipeline_shot_type', '-')} "
+              f"scratches_filled={info.get('scratches_filled', 0)}")
+        for n, (issue, fix) in enumerate(zip(info.get("issues", []), info.get("fixes", [])), 1):
+            print(f"    fix {n}: {issue['type']} {issue['box_2d']} -> {fix['result']}")
         print("    " + caption.replace("\n", "\n    ") + "\n")
 
     wall = time.perf_counter() - wall_start
     print(f"Succeeded {done}/{len(files)}. Processing time {processing:.2f}s "
           f"(avg {processing / len(files):.2f}s/image), wall time {wall:.2f}s "
           f"including rate-limit waits.")
+
+
+def _save_before(src, dst):
+    img = load_image(src)
+    if img.width > MAX_BEFORE_WIDTH:
+        img = img.resize((MAX_BEFORE_WIDTH, round(img.height * MAX_BEFORE_WIDTH / img.width)),
+                         Image.LANCZOS)
+    img.save(dst, "JPEG", quality=92)
 
 
 if __name__ == "__main__":
