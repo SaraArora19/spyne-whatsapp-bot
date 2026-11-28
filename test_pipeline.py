@@ -83,7 +83,7 @@ def main():
             f.write(caption + "\n")
         print(f"{prefix} -> {output_path or '(no image: not a car)'}")
         print(f"    gemini={info.get('gemini_shot_type') or 'unavailable'} "
-              f"rotation={info.get('rotation', 0)} "
+              f"ground={info.get('ground_side') or '-'} rotation={info.get('rotation', 0)} "
               f"pipeline={info.get('pipeline_shot_type', '-')} "
               f"mask: largest={info.get('mask_largest_frac', 0):.0%} "
               f"solidity={info.get('mask_solidity', 0):.2f}"

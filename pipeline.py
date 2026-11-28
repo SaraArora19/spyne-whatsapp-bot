@@ -132,8 +132,10 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         e.g. from the vision model's "rotation" field.
 
     Any exterior also has to pass the mask-quality gate (largest component
-    >= MIN_LARGEST_COMPONENT of the mask, solidity >= MIN_SOLIDITY) to get
-    the studio background; otherwise the original background is kept.
+    >= MIN_LARGEST_COMPONENT of the mask, solidity >= MIN_SOLIDITY, at most
+    MAX_SEMI_TRANSPARENT of the mask semi-transparent) to get the studio
+    background; otherwise the original background is kept.
+    stats["studio_skipped"] says why: "cut off", "mask quality" or "no car mask".
     """
     if output_path is None:
         stem = os.path.splitext(input_path)[0]
@@ -150,6 +152,9 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
     stats["rotation"] = rotate
     solid = _solid_mask(raw_mask, np.asarray(img))
     stats.update(_mask_quality(solid))
+    # A mask the model wasn't sure about (lots of semi-transparent pixels) is
+    # unreliable as a cutout even when its shape looks fine.
+    stats["mask_ok"] = stats["mask_ok"] and stats["semi_transparent"] <= MAX_SEMI_TRANSPARENT
     alpha = None
     if force_interior:
         stats["shot_type"] = INTERIOR
@@ -158,8 +163,14 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         # (usually the bottom). Cut off on 2+ sides, a studio cutout would
         # float with straight cut edges, so keep the original background.
         alpha = _finish_mask(solid)
-        studio = (alpha >= 128).any() and stats["borders_touched"] <= MAX_STUDIO_BORDERS
-        stats["shot_type"] = EXTERIOR if studio else INTERIOR
+        if not (alpha >= 128).any():
+            stats["shot_type"] = INTERIOR
+            stats["studio_skipped"] = "no car mask"
+        elif stats["borders_touched"] > MAX_STUDIO_BORDERS:
+            stats["shot_type"] = INTERIOR
+            stats["studio_skipped"] = "cut off"
+        else:
+            stats["shot_type"] = EXTERIOR
     # Quality gate: a fragmented or ragged mask would make a bad cutout, so
     # keep the original background instead of a studio composite.
     if stats["shot_type"] == EXTERIOR and not stats["mask_ok"]:

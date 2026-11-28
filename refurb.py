@@ -72,6 +72,12 @@ ISSUE_LABELS = {
     "mud_tyre_wheel": "Mud on tyre/wheel", "dent": "Dent", "broken_part": "Broken part",
 }
 MAX_ISSUES = 12  # cap on reported issues; extra ones are dropped, least severe first
+# Gemini says where the ground is; the clockwise rotation that puts it at the
+# bottom is worked out here (a clockwise turn moves left -> top, right -> bottom).
+GROUND_SIDE_ROTATION = {"bottom": 0, "top": 180, "left": 270, "right": 90}
+CUT_OFF_TIP = ("Tip: for a full studio target, send a photo showing the whole car, "
+               "taken from bumper height.")
+TIP_SKIP_REASONS = {"cut off", "mask quality"}  # studio skips that get the tip
 BOX_PAD = 0.10  # pad each box by 10% of its size on every side
 MIN_BOX_SIZE = 5  # in 0-1000 units; smaller boxes are discarded
 
@@ -84,11 +90,11 @@ ANALYSIS_SCHEMA = {
             "description": "exterior: outside of a car (whole or partial). "
             "interior: cabin, seats, dashboard, boot. not_car: anything else.",
         },
-        "rotation": {
-            "type": "integer",
-            "enum": [0, 90, 180, 270],
-            "description": "Clockwise degrees to rotate the image so the scene is upright "
-            "(ground at the bottom). 0 if already upright.",
+        "ground_side": {
+            "type": "string",
+            "enum": list(GROUND_SIDE_ROTATION),
+            "description": "On which side of the image is the ground or the bottom of the "
+            "car's wheels?",
         },
         "issues": {
             "type": "array",
@@ -113,7 +119,7 @@ ANALYSIS_SCHEMA = {
             },
         },
     },
-    "required": ["shot_type", "rotation", "issues"],
+    "required": ["shot_type", "ground_side", "issues"],
 }
 
 ANALYSIS_PROMPT = f"""You are a meticulous used-car inspector preparing a reconditioning job
@@ -145,8 +151,10 @@ Issue types:
 
 Report up to {MAX_ISSUES} issues. If there are more, keep the most severe ones.
 
-rotation: if the photo is sideways or upside down, the clockwise rotation (90, 180 or
-270) that makes it upright; otherwise 0. A slightly tilted camera is still 0.
+ground_side: on which side of the image is the ground or the bottom of the car's wheels:
+bottom, top, left or right? Answer for the image exactly as given. For a normal upright
+photo this is "bottom"; a slightly tilted camera is still "bottom". For interiors, use
+the side where the floor / carpets are.
 
 box_2d is [ymin, xmin, ymax, xmax] with integer coordinates normalised to 0-1000
 (0,0 = top-left of the image AS GIVEN, before any rotation).
@@ -186,6 +194,7 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
         img = load_image(input_path)  # EXIF-corrected: boxes refer to this
         analysis = _analyse(_to_jpeg_bytes(img))
         shot_type, rotation = analysis["shot_type"], analysis["rotation"]
+        ground_side = analysis["ground_side"]
         # Boxes come in the frame Gemini saw; move them into the upright frame
         # that the pipeline will process.
         issues = [{**i, "box_2d": rotate_box(i["box_2d"], rotation)} for i in analysis["issues"]]
@@ -193,10 +202,10 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     except RefurbError as exc:
         # Don't fail the job: detailing only, caption says no issue list.
         print(f"[refurb] analysis unavailable, continuing without it: {exc}")
-        shot_type, issues, gemini_shot, rotation = None, None, None, 0
+        shot_type, issues, gemini_shot, rotation, ground_side = None, None, None, 0, None
     if shot_type == "not_car":
         return None, NOT_CAR_MESSAGE, {"gemini_shot_type": "not_car", "issues": issues or [],
-                                       "rotation": rotation}
+                                       "rotation": rotation, "ground_side": ground_side}
 
     if output_path is None:
         output_path = f"{os.path.splitext(input_path)[0]}_target.jpg"
@@ -231,6 +240,7 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     info = {
         "gemini_shot_type": gemini_shot,
         "pipeline_shot_type": stats["shot_type"],
+        "ground_side": ground_side,
         "rotation": rotation,
         "mask_largest_frac": stats["mask_largest_frac"],
         "mask_solidity": stats["mask_solidity"],
@@ -239,7 +249,12 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
         "fixes": fixes_log,
         "scratches_filled": stats.get("scratches_filled", 0),
     }
-    return output_path, _caption(issues), info
+    # Exterior that couldn't get a studio background because the photo cuts
+    # the car off (or the cutout was unreliable, which in practice is mostly
+    # cut-off close-ups): tell the sender how to get a full studio target.
+    tip = CUT_OFF_TIP if (shot_type == "exterior"
+                          and info["studio_skipped"] in TIP_SKIP_REASONS) else None
+    return output_path, _caption(issues, tip=tip), info
 
 
 def rotate_box(box_2d, degrees_cw):
@@ -367,11 +382,14 @@ def _analyse(jpeg):
         rank = {"severe": 0, "moderate": 1, "minor": 2, "": 3}
         print(f"[refurb] {len(issues)} issues returned, keeping the {MAX_ISSUES} most severe")
         issues = sorted(issues, key=lambda i: rank[i["severity"]])[:MAX_ISSUES]
-    rotation = result.get("rotation", 0)
-    if rotation not in (0, 90, 180, 270):
-        print(f"[refurb] ignoring invalid rotation: {rotation!r}")
-        rotation = 0
-    return {"shot_type": shot_type, "rotation": rotation, "issues": issues}
+    ground_side = result.get("ground_side")
+    if ground_side not in GROUND_SIDE_ROTATION:
+        print(f"[refurb] invalid ground_side {ground_side!r}; assuming upright")
+        ground_side = "bottom"
+    rotation = GROUND_SIDE_ROTATION[ground_side]
+    print(f"[refurb] ground_side={ground_side} -> rotate {rotation} deg clockwise")
+    return {"shot_type": shot_type, "ground_side": ground_side, "rotation": rotation,
+            "issues": issues}
 
 
 def _call(models, body, timeout, action):
@@ -543,19 +561,24 @@ def _add_label(img):
     return Image.alpha_composite(img, overlay).convert("RGB")
 
 
-def _caption(issues, limit=1500):
+def _caption(issues, limit=1500, tip=None):
+    """Caption text; `tip` (if any) goes on its own line at the end and is
+    never cut off by the WhatsApp length limit."""
+    suffix = f"\n\n{tip}" if tip else ""
+    limit -= len(suffix)
     if issues is None:  # analysis step failed
-        return (
-            "Target preview. Issue list unavailable (the inspection service didn't "
-            "respond). Please inspect the car manually."
-        )
-    if not issues:
-        return "Target preview. No visible cosmetic issues found."
-    lines = ["Target preview. To reach this, fix:"]
-    for i in issues:
-        where = f", {i['location']}" if i["location"] else ""
-        sev = f" [{i['severity']}]" if i["severity"] else ""
-        repair = "" if i["type"] in EDITABLE else ": needs repair (not shown fixed)"
-        lines.append(f"- {ISSUE_LABELS.get(i['type'], i['type'])}{where}{sev}{repair}")
-    text = "\n".join(lines)
-    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."  # WhatsApp body limit
+        text = ("Target preview. Issue list unavailable (the inspection service didn't "
+                "respond). Please inspect the car manually.")
+    elif not issues:
+        text = "Target preview. No visible cosmetic issues found."
+    else:
+        lines = ["Target preview. To reach this, fix:"]
+        for i in issues:
+            where = f", {i['location']}" if i["location"] else ""
+            sev = f" [{i['severity']}]" if i["severity"] else ""
+            repair = "" if i["type"] in EDITABLE else ": needs repair (not shown fixed)"
+            lines.append(f"- {ISSUE_LABELS.get(i['type'], i['type'])}{where}{sev}{repair}")
+        text = "\n".join(lines)
+    if len(text) > limit:  # WhatsApp body limit
+        text = text[: limit - 3].rstrip() + "..."
+    return text + suffix
