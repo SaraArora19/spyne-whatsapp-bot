@@ -1,0 +1,14 @@
+{
+  "message_uuid": "cccccccc-dddd-4eee-8fff-0123456789ab",
+  "to": "447700900001",
+  "from": "14157386102",
+  "timestamp": "2025-02-03T12:16:00Z",
+  "status": "rejected",
+  "channel": "whatsapp",
+  "error": {
+    "type": "https://developer.vonage.com/api-errors/messages#1000",
+    "title": 1000,
+    "detail": "Throttled - You have exceeded the submission capacity allowed on this account. Please wait and retry",
+    "instance": "bf0ca0bf927b3b52e3cb03217e1a1ddf"
+  }
+}

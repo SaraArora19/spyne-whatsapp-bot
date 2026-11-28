@@ -12,12 +12,14 @@ import os
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import app  # noqa: E402
+import common  # noqa: E402
 from refurb import RefurbError  # noqa: E402
 
 with open(os.path.join(os.path.dirname(__file__), "sample_text_payload.json"), encoding="utf-8") as f:
@@ -51,12 +53,12 @@ class SyncExecutor:
 class WebhookTests(unittest.TestCase):
     def setUp(self):
         app._seen.clear()
-        self.client = app.app.test_client()
+        self.client = app.create_app("meta").test_client()
         self.patches = [
             mock.patch.object(app, "EXECUTOR", SyncExecutor()),
             mock.patch.object(app, "WHATSAPP_VERIFY_TOKEN", "verify-me"),
             mock.patch.object(app, "WHATSAPP_APP_SECRET", None),
-            mock.patch.object(app, "PUBLIC_BASE_URL", "https://bot.example.com"),
+            mock.patch.object(common, "PUBLIC_BASE_URL", "https://bot.example.com"),
             mock.patch.object(app, "send_text"),
             mock.patch.object(app, "send_image"),
         ]
@@ -122,10 +124,10 @@ class WebhookTests(unittest.TestCase):
     def test_image_message_full_flow(self):
         out = os.path.join(app.OUTPUT_DIR, "abc_target.jpg")
         with mock.patch.object(app, "download_media", return_value="/tmp/in.jpg") as dl, \
-                mock.patch.object(app, "make_target_image", return_value=(out, "Target preview. Fix: x")):
+                mock.patch.object(common, "make_target_image", return_value=(out, "Target preview. Fix: x")):
             self.assertEqual(self.post(image_payload()).status_code, 200)
         dl.assert_called_once_with("MEDIA123")
-        self.send_text.assert_called_once_with(SENDER, app.WORKING_MESSAGE)
+        self.send_text.assert_called_once_with(SENDER, common.WORKING_MESSAGE)
         self.send_image.assert_called_once_with(
             SENDER, "https://bot.example.com/static/outputs/abc_target.jpg", "Target preview. Fix: x")
 
@@ -133,7 +135,7 @@ class WebhookTests(unittest.TestCase):
         caption = "Target preview. To reach this, fix:\n" + "\n".join(f"- Scratch {i}" + "x" * 80 for i in range(14))
         out = os.path.join(app.OUTPUT_DIR, "abc_target.jpg")
         with mock.patch.object(app, "download_media", return_value="in.jpg"), \
-                mock.patch.object(app, "make_target_image", return_value=(out, caption)):
+                mock.patch.object(common, "make_target_image", return_value=(out, caption)):
             self.post(image_payload())
         sent_caption = self.send_image.call_args[0][2]
         self.assertLessEqual(len(sent_caption), app.CAPTION_LIMIT)
@@ -141,37 +143,37 @@ class WebhookTests(unittest.TestCase):
 
     def test_not_car_sends_caption_only(self):
         with mock.patch.object(app, "download_media", return_value="in.jpg"), \
-                mock.patch.object(app, "make_target_image", return_value=(None, "Please send a car")):
+                mock.patch.object(common, "make_target_image", return_value=(None, "Please send a car")):
             self.post(image_payload())
         self.send_image.assert_not_called()
         self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, "Please send a car"))
 
     def test_download_error_message(self):
         with mock.patch.object(app, "download_media", side_effect=RuntimeError("404")), \
-                mock.patch.object(app, "make_target_image") as make:
+                mock.patch.object(common, "make_target_image") as make:
             self.post(image_payload())
         make.assert_not_called()
-        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, app.DOWNLOAD_ERROR_MESSAGE))
+        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, common.DOWNLOAD_ERROR_MESSAGE))
 
     def test_refurb_error_message(self):
         with mock.patch.object(app, "download_media", return_value="in.jpg"), \
-                mock.patch.object(app, "make_target_image", side_effect=RefurbError("service busy")):
+                mock.patch.object(common, "make_target_image", side_effect=RefurbError("service busy")):
             self.post(image_payload())
         self.assertIn("service busy", self.send_text.call_args_list[-1][0][1])
 
     def test_unexpected_error_message(self):
         with mock.patch.object(app, "download_media", return_value="in.jpg"), \
-                mock.patch.object(app, "make_target_image", side_effect=ValueError("boom")):
+                mock.patch.object(common, "make_target_image", side_effect=ValueError("boom")):
             self.post(image_payload())
-        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, app.GENERIC_ERROR_MESSAGE))
+        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, common.GENERIC_ERROR_MESSAGE))
 
     def test_send_image_failure_message(self):
         self.send_image.side_effect = RuntimeError("HTTP 400")
         out = os.path.join(app.OUTPUT_DIR, "abc_target.jpg")
         with mock.patch.object(app, "download_media", return_value="in.jpg"), \
-                mock.patch.object(app, "make_target_image", return_value=(out, "cap")):
+                mock.patch.object(common, "make_target_image", return_value=(out, "cap")):
             self.post(image_payload())
-        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, app.SEND_ERROR_MESSAGE))
+        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, common.SEND_ERROR_MESSAGE))
 
     def test_webhook_returns_before_job_finishes(self):
         release, done = threading.Event(), threading.Event()
@@ -180,7 +182,7 @@ class WebhookTests(unittest.TestCase):
             release.wait(5)
             done.set()
 
-        with mock.patch.object(app, "EXECUTOR", app.ThreadPoolExecutor(max_workers=1)), \
+        with mock.patch.object(app, "EXECUTOR", ThreadPoolExecutor(max_workers=1)), \
                 mock.patch.object(app, "handle_image", slow_job):
             r = self.post(image_payload())
             self.assertEqual(r.status_code, 200)
