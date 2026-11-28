@@ -71,6 +71,7 @@ ISSUE_LABELS = {
     "scratch": "Scratch", "scuff": "Scuff", "dirt_paint": "Dirt",
     "mud_tyre_wheel": "Mud on tyre/wheel", "dent": "Dent", "broken_part": "Broken part",
 }
+MAX_ISSUES = 12  # cap on reported issues; extra ones are dropped, least severe first
 BOX_PAD = 0.10  # pad each box by 10% of its size on every side
 MIN_BOX_SIZE = 5  # in 0-1000 units; smaller boxes are discarded
 
@@ -91,7 +92,8 @@ ANALYSIS_SCHEMA = {
         },
         "issues": {
             "type": "array",
-            "description": "Visible cosmetic issues only. Empty if none.",
+            "description": f"Visible cosmetic issues only, at most {MAX_ISSUES}. Empty if none.",
+            "maxItems": MAX_ISSUES,
             "items": {
                 "type": "object",
                 "properties": {
@@ -114,26 +116,47 @@ ANALYSIS_SCHEMA = {
     "required": ["shot_type", "rotation", "issues"],
 }
 
-ANALYSIS_PROMPT = """You are inspecting a used-car photo for a dealer's reconditioning team.
-Classify the shot, then list every VISIBLE cosmetic issue with a tight bounding box.
+ANALYSIS_PROMPT = f"""You are a meticulous used-car inspector preparing a reconditioning job
+sheet for a dealer. Classify the shot, then find every VISIBLE cosmetic defect. Dealers
+rely on this list: missing a defect is worse than a long list, so be thorough.
+
+How to inspect (exterior shots): go panel by panel and look closely at each one that is
+visible, in this order:
+  bonnet; roof and pillars; front bumper; rear bumper / boot lid; each front wing; each
+  door (front and rear, left and right); each rear quarter panel; side skirts; mirrors;
+  each wheel arch; each tyre and wheel; headlights, tail lights, fog lights; windscreen,
+  side windows and rear glass.
+For every panel ask: scratches? scuffs? dents? dirt? anything cracked or broken?
+Always check every visible tyre, wheel and wheel arch for mud or dirt, and report it if
+you can see it. For interiors, go seat by seat, then dashboard, steering wheel, door cards,
+carpets and headlining.
 
 Issue types:
-- scratch: thin line marks in the paint or clear coat
-- scuff: rubbed / abraded patch of paint or plastic
-- dirt_paint: dust, dirt, water spots or droppings on paint (for interiors: stains or
-  dirt on seats, dashboard, carpets)
-- mud_tyre_wheel: mud or dirt on tyres or wheels
+- scratch: thin line marks in the paint or clear coat. Report EACH scratch separately
+  with its own tight box. If many fine scratches sit in one small patch, one box
+  around that patch is fine; scratches on different panels are always separate issues.
+- scuff: rubbed / abraded patch of paint or plastic (e.g. bumper corners)
+- dirt_paint: dust, dirt, mud splashes, water spots or droppings on painted panels (for
+  interiors: stains or dirt on seats, dashboard, carpets)
+- mud_tyre_wheel: mud or dirt on tyres, wheels or the black wheel-arch liners/cladding
 - dent: deformed panel
 - broken_part: cracked, broken or missing light, mirror, bumper, trim, glass (for
   interiors: tears, cracks, broken parts)
+
+Report up to {MAX_ISSUES} issues. If there are more, keep the most severe ones.
 
 rotation: if the photo is sideways or upside down, the clockwise rotation (90, 180 or
 270) that makes it upright; otherwise 0. A slightly tilted camera is still 0.
 
 box_2d is [ymin, xmin, ymax, xmax] with integer coordinates normalised to 0-1000
-(0,0 = top-left of the image AS GIVEN, before any rotation). One box per issue; box the damaged area tightly, not
-the whole panel. Only report what you can actually see. Do not guess hidden damage.
-Reflections of the sky or surroundings on paint are NOT issues. No cost estimates."""
+(0,0 = top-left of the image AS GIVEN, before any rotation).
+Boxes must be TIGHT around the defect itself, with only a small margin: box the
+scratch, not the door; the muddy part of the tyre, not the whole corner of the car.
+A loose box is worse than a tight one, because the fix is applied inside the box.
+
+Only report what you can actually see. Do not guess hidden damage. Reflections of the
+sky, buildings or trees on glossy paint are NOT defects, and neither are panel gaps,
+badges, trim lines or design creases. No cost estimates."""
 
 
 class RefurbError(Exception):
@@ -339,6 +362,11 @@ def _analyse(jpeg):
             "severity": severity if severity in ("minor", "moderate", "severe") else "",
             "box_2d": box,
         })
+    if len(issues) > MAX_ISSUES:
+        # Keep the most severe; stable sort keeps Gemini's order within a severity.
+        rank = {"severe": 0, "moderate": 1, "minor": 2, "": 3}
+        print(f"[refurb] {len(issues)} issues returned, keeping the {MAX_ISSUES} most severe")
+        issues = sorted(issues, key=lambda i: rank[i["severity"]])[:MAX_ISSUES]
     rotation = result.get("rotation", 0)
     if rotation not in (0, 90, 180, 270):
         print(f"[refurb] ignoring invalid rotation: {rotation!r}")
