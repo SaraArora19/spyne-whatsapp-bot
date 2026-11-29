@@ -1,4 +1,3 @@
-cat > README.md <<'EOF'
 # WhatsApp Dealer Reconditioning Benchmark Bot
 
 A WhatsApp bot for internal dealer use: a dealer sends a raw photo of a car,
@@ -34,24 +33,27 @@ benchmark tool anyway: it's explainable, repeatable, and every edit traces
 back to a specific detected issue rather than a black-box regeneration.
 
 ## Architecture
+
+```
 WhatsApp (dealer)
-│
-▼
+      │
+      ▼
 Flask webhook (app.py / vonage_bot.py, shared logic in common.py)
-│ replies "Working on your target preview…" immediately,
-│ then processes in a background thread
-▼
+      │   replies "Working on your target preview…" immediately,
+      │   then processes in a background thread
+      ▼
 refurb.py: make_target_image()
-├─ Gemini Vision analysis (shot type, issues, bounding boxes, rotation)
-├─ targeted_fixes.py — per-issue OpenCV repairs inside each box
-│ (scratch inpainting, mud/tyre cleanup, dirt/paint smoothing)
-├─ detailing.py — car-mask-only white balance, CLAHE, vibrance, gloss
-└─ pipeline.py — background removal (rembg) + studio background
-(only when the mask-quality gate passes; otherwise the original
-background is kept and only targeted fixes + detailing run)
-│
-▼
+      ├─ Gemini Vision analysis (shot type, issues, bounding boxes, rotation)
+      ├─ targeted_fixes.py — per-issue OpenCV repairs inside each box
+      │    (scratch inpainting, mud/tyre cleanup, dirt/paint smoothing)
+      ├─ detailing.py — car-mask-only white balance, CLAHE, vibrance, gloss
+      └─ pipeline.py — background removal (rembg) + studio background
+           (only when the mask-quality gate passes; otherwise the original
+           background is kept and only targeted fixes + detailing run)
+      │
+      ▼
 Reply sent back via WhatsApp with the target image + issue caption
+```
 
 Dents and broken parts are not "fixed" in the image — they're listed in the
 caption as needing repair, so the benchmark never pretends a repair is
@@ -85,6 +87,11 @@ cp .env.example .env   # fill in your own keys
 python app.py
 ngrok http 5000        # in a second terminal
 ```
+
+`.env` variables: `GEMINI_API_KEY`, `PUBLIC_BASE_URL`, `PROVIDER`
+(`vonage` or `meta`), `VONAGE_API_KEY`, `VONAGE_API_SECRET`,
+`VONAGE_SANDBOX_NUMBER`, and for Meta `WHATSAPP_TOKEN`,
+`WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`.
 
 Point your provider's webhook at `<PUBLIC_BASE_URL>/vonage/inbound` and
 `<PUBLIC_BASE_URL>/vonage/status` (Vonage) or `<PUBLIC_BASE_URL>/whatsapp`
@@ -122,21 +129,3 @@ python test_pipeline.py [folder]          # runs the pipeline over samples/,
   there's labelled dealer photo data.
 - A review step where dealer ops can approve or redo a target before it
   becomes the benchmark.
-EOF
-
-cat > .env.example <<'EOF'
-GEMINI_API_KEY=
-PUBLIC_BASE_URL=
-PROVIDER=vonage
-
-VONAGE_API_KEY=
-VONAGE_API_SECRET=
-VONAGE_SANDBOX_NUMBER=
-
-WHATSAPP_TOKEN=
-WHATSAPP_PHONE_NUMBER_ID=
-WHATSAPP_VERIFY_TOKEN=
-WHATSAPP_APP_SECRET=
-EOF
-
-git status --short
