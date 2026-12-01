@@ -1,7 +1,8 @@
 """Vonage Messages API (sandbox) webhooks, used when PROVIDER=vonage.
 
 POST /vonage/inbound  inbound WhatsApp messages: answers 200 at once and does
-                      the work in a background thread
+                      the work in a background thread (photo -> menu ->
+                      dealer replies 1/2/3, see common.py)
 POST /vonage/status   message status updates: logged in full
 
 Payload shapes follow Vonage's Messages API v1 spec (developer.vonage.com,
@@ -23,8 +24,8 @@ import re
 import requests
 from flask import Blueprint, request
 
-from common import (EXECUTOR, HTTP_TIMEOUT, NOT_IMAGE_MESSAGE, TEXT_LIMIT, SeenIds, log,
-                    run_target_job, safe_send, save_image_response)
+from common import (HTTP_TIMEOUT, TEXT_LIMIT, SeenIds, accept_photo, accept_text, log,
+                    save_image_response)
 
 VONAGE_API_KEY = os.getenv("VONAGE_API_KEY")
 VONAGE_API_SECRET = os.getenv("VONAGE_API_SECRET")
@@ -73,9 +74,10 @@ def inbound():
 
     log.info("message %s from %s, type %s", message["id"], message["from"], message["type"])
     if message["type"] == "image" and message.get("image_url"):
-        EXECUTOR.submit(handle_image, message)
+        url = message["image_url"]
+        accept_photo(message["id"], message["from"], lambda: download_image(url), send_text)
     else:
-        EXECUTOR.submit(safe_send, send_text, message["from"], NOT_IMAGE_MESSAGE)
+        accept_text(message["id"], message["from"], message.get("text"), send_text, send_image)
     return "OK", 200
 
 
@@ -90,7 +92,7 @@ def status():
 
 
 def parse_inbound(payload):
-    """Return {"id", "from", "channel", "type", "image_url"} or None."""
+    """Return {"id", "from", "channel", "type", "image_url", "text"} or None."""
     if not isinstance(payload, dict):
         return None
     message_uuid, sender = payload.get("message_uuid"), payload.get("from")
@@ -98,8 +100,10 @@ def parse_inbound(payload):
         return None
     image = payload.get("image") if isinstance(payload.get("image"), dict) else {}
     message_type = payload.get("message_type")
+    text = payload.get("text") if message_type == "text" else None
     return {"id": message_uuid, "from": e164_digits(sender), "channel": payload.get("channel"),
-            "type": message_type, "image_url": image.get("url") if message_type == "image" else None}
+            "type": message_type, "image_url": image.get("url") if message_type == "image" else None,
+            "text": text if isinstance(text, str) else None}
 
 
 def log_status(payload):
@@ -122,12 +126,7 @@ def log_status(payload):
     log.log(level, "  status raw: %s", json.dumps(payload, ensure_ascii=False))
 
 
-# --- background job ---------------------------------------------------------------
-
-
-def handle_image(message):
-    url = message["image_url"]
-    run_target_job(message["id"], message["from"], lambda: download_image(url), send_text, send_image)
+# --- media download ---------------------------------------------------------------
 
 
 def download_image(url):

@@ -8,7 +8,8 @@ PROVIDER in .env picks the WhatsApp provider (default "meta"):
   vonage  Vonage Messages API sandbox, see vonage_bot.py
           POST /vonage/inbound, POST /vonage/status
 
-Both answer 200 straight away and do the work in a background thread.
+Both answer 200 straight away and do the work in a background thread. A photo
+is downloaded and kept until the dealer replies 1, 2 or 3 (see common.py).
 
 Configuration for Meta (.env):
   WHATSAPP_TOKEN            access token (Bearer) for the Graph API
@@ -30,8 +31,8 @@ import os
 import requests
 from flask import Blueprint, Flask, request
 
-from common import (CAPTION_LIMIT, EXECUTOR, HTTP_TIMEOUT, NOT_IMAGE_MESSAGE, OUTPUT_DIR,  # noqa: F401
-                    STATIC_DIR, TEXT_LIMIT, SeenIds, log, run_target_job, safe_send,
+from common import (CAPTION_LIMIT, HTTP_TIMEOUT, NOT_IMAGE_MESSAGE, OUTPUT_DIR,  # noqa: F401
+                    STATIC_DIR, TEXT_LIMIT, SeenIds, accept_photo, accept_text, log,
                     save_image_response)
 
 PROVIDER = os.getenv("PROVIDER", "meta").strip().lower()
@@ -114,15 +115,16 @@ def webhook():
 
     log.info("message %s from %s, type %s", message["id"], message["from"], message["type"])
     if message["type"] == "image" and message.get("media_id"):
-        EXECUTOR.submit(handle_image, message)
+        media_id = message["media_id"]
+        accept_photo(message["id"], message["from"], lambda: download_media(media_id), send_text)
     else:
-        EXECUTOR.submit(_safe_send_text, message["from"], NOT_IMAGE_MESSAGE)
+        accept_text(message["id"], message["from"], message.get("text"), send_text, send_image)
     return "OK", 200
 
 
 def parse_message(payload):
-    """Return {"id", "from", "type", "media_id"} for the first inbound
-    message, or None for status updates / payloads without messages."""
+    """Return {"id", "from", "type", "media_id", "text"} for the first
+    inbound message, or None for status updates / payloads without messages."""
     if not isinstance(payload, dict):
         return None
     try:
@@ -136,7 +138,9 @@ def parse_message(payload):
     if not msg.get("id") or not msg.get("from"):
         return None
     media_id = (msg.get("image") or {}).get("id") if msg.get("type") == "image" else None
-    return {"id": msg["id"], "from": msg["from"], "type": msg.get("type"), "media_id": media_id}
+    text = (msg.get("text") or {}).get("body") if msg.get("type") == "text" else None
+    return {"id": msg["id"], "from": msg["from"], "type": msg.get("type"), "media_id": media_id,
+            "text": text}
 
 
 def iter_statuses(payload):
@@ -183,13 +187,7 @@ def _valid_signature(raw, header):
     return hmac.compare_digest(header[len("sha256="):], expected)
 
 
-# --- background job -------------------------------------------------------------
-
-
-def handle_image(message):
-    media_id = message["media_id"]
-    run_target_job(message["id"], message["from"], lambda: download_media(media_id),
-                   send_text, send_image)
+# --- media download ---------------------------------------------------------------
 
 
 def download_media(media_id):
@@ -228,10 +226,6 @@ def _send(to, content):
     _raise_for_graph(resp, f"send {content['type']} to {to}")
     log.info("sent %s to %s", content["type"], to)
     return resp.json()
-
-
-def _safe_send_text(to, body):
-    safe_send(send_text, to, body)
 
 
 def _raise_for_graph(resp, what):

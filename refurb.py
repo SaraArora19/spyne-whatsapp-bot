@@ -1,6 +1,7 @@
 """Reconditioning target images.
 
 make_target_image(input_path) -> (output_path, caption)
+list_issues(input_path) -> text   (issue list only: Gemini analysis, no image work)
 
 "Gemini locates, OpenCV fixes":
 
@@ -34,11 +35,13 @@ import time
 import numpy as np
 import requests
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from detailing import detail
-from pipeline import load_image, process_image_with_stats, rotate_image
 from targeted_fixes import EDITABLE, apply_fixes
+
+# pipeline.py (rembg, onnxruntime, scipy) is imported inside the functions
+# that build images, so list_issues() and the webhook modules don't load it.
 
 load_dotenv()
 
@@ -171,20 +174,43 @@ class RefurbError(Exception):
     """Raised with a message that is safe to show to the user."""
 
 
-def make_target_image(input_path, output_path=None):
+def make_target_image(input_path, output_path=None, with_issues=True):
     """Return (output_path, caption). output_path is None for non-car photos.
 
     By default the result is written next to the input as <name>_target.jpg.
+    with_issues=False gives the short caption "Target preview." (plus the
+    cut-off tip when it applies) instead of the issue list.
     """
-    output_path, caption, _ = make_target_image_with_info(input_path, output_path)
+    output_path, caption, _ = make_target_image_with_info(input_path, output_path,
+                                                          with_issues=with_issues)
     return output_path, caption
 
 
-def make_target_image_with_info(input_path, output_path=None, scratch_reduction=None):
+def list_issues(input_path):
+    """Issue list only, as message text: the Gemini analysis without
+    background removal, OpenCV fixes or the studio background. An analysis
+    failure does not raise: the text then says the list is unavailable."""
+    img = ImageOps.exif_transpose(Image.open(input_path)).convert("RGB")  # as pipeline.load_image
+    try:
+        if not GEMINI_API_KEY:
+            raise RefurbError("GEMINI_API_KEY is not set")
+        analysis = _analyse(_to_jpeg_bytes(img))
+    except RefurbError as exc:
+        print(f"[refurb] analysis unavailable for issue list: {exc}")
+        return _caption(None, target=False)
+    if analysis["shot_type"] == "not_car":
+        return NOT_CAR_MESSAGE
+    return _caption(analysis["issues"], target=False)
+
+
+def make_target_image_with_info(input_path, output_path=None, scratch_reduction=None,
+                                with_issues=True):
     """Like make_target_image, plus an info dict for review:
     gemini_shot_type (None if analysis was unavailable), pipeline_shot_type,
     issues (validated, with normalised "box_2d"), fixes (what each targeted
     fix did) and scratches_filled (generic detailing scratch pass)."""
+    from pipeline import load_image, process_image_with_stats
+
     if scratch_reduction is None:
         scratch_reduction = SCRATCH_REDUCTION
 
@@ -254,7 +280,8 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     # cut-off close-ups): tell the sender how to get a full studio target.
     tip = CUT_OFF_TIP if (shot_type == "exterior"
                           and info["studio_skipped"] in TIP_SKIP_REASONS) else None
-    return output_path, _caption(issues, tip=tip), info
+    caption = _caption(issues, tip=tip) if with_issues else _short_caption(tip)
+    return output_path, caption, info
 
 
 def rotate_box(box_2d, degrees_cw):
@@ -310,6 +337,8 @@ def save_debug_boxes(input_path, issues, path, rotation=0):
     """Draw Gemini's boxes (solid) and the padded fix region (thin) with
     "type severity" labels on the EXIF-corrected original, rotated upright
     the same way as the processed image (issues' boxes are in that frame)."""
+    from pipeline import load_image, rotate_image
+
     img = rotate_image(load_image(input_path), rotation)
     w, h = img.size
     draw = ImageDraw.Draw(img)
@@ -561,22 +590,35 @@ def _add_label(img):
     return Image.alpha_composite(img, overlay).convert("RGB")
 
 
-def _caption(issues, limit=1500, tip=None):
+def _short_caption(tip=None):
+    """Caption for a target image sent without the issue list."""
+    return f"{LABEL_TEXT}." + (f"\n\n{tip}" if tip else "")
+
+
+def _caption(issues, limit=1500, tip=None, target=True):
     """Caption text; `tip` (if any) goes on its own line at the end and is
-    never cut off by the WhatsApp length limit."""
+    never cut off by the WhatsApp length limit. target=False words it as a
+    standalone issue list (no target image goes with it)."""
     suffix = f"\n\n{tip}" if tip else ""
     limit -= len(suffix)
+    prefix = "Target preview. " if target else ""
     if issues is None:  # analysis step failed
-        text = ("Target preview. Issue list unavailable (the inspection service didn't "
+        text = (f"{prefix}Issue list unavailable (the inspection service didn't "
                 "respond). Please inspect the car manually.")
     elif not issues:
-        text = "Target preview. No visible cosmetic issues found."
+        text = f"{prefix}No visible cosmetic issues found."
     else:
-        lines = ["Target preview. To reach this, fix:"]
+        lines = ["Target preview. To reach this, fix:" if target
+                 else "Fix before reconditioning:"]
         for i in issues:
             where = f", {i['location']}" if i["location"] else ""
             sev = f" [{i['severity']}]" if i["severity"] else ""
-            repair = "" if i["type"] in EDITABLE else ": needs repair (not shown fixed)"
+            if i["type"] in EDITABLE:
+                repair = ""
+            elif target:
+                repair = ": needs repair (not shown fixed)"
+            else:
+                repair = ": needs repair"
             lines.append(f"- {ISSUE_LABELS.get(i['type'], i['type'])}{where}{sev}{repair}")
         text = "\n".join(lines)
     if len(text) > limit:  # WhatsApp body limit
