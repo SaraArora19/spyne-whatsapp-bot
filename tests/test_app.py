@@ -26,7 +26,7 @@ from refurb import RefurbError  # noqa: E402
 with open(os.path.join(os.path.dirname(__file__), "sample_text_payload.json"), encoding="utf-8") as f:
     TEXT_PAYLOAD = json.load(f)
 
-SENDER = "918384999090"
+SENDER = "919999999999"
 OUT = os.path.join(common.OUTPUT_DIR, "abc_target.jpg")
 OUT_URL = "https://bot.example.com/static/outputs/abc_target.jpg"
 
