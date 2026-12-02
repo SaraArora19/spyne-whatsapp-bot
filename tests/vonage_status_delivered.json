@@ -1,9 +1,0 @@
-{
-  "message_uuid": "cccccccc-dddd-4eee-8fff-0123456789ab",
-  "to": "447700900001",
-  "from": "14157386102",
-  "timestamp": "2025-02-03T12:16:00Z",
-  "status": "delivered",
-  "channel": "whatsapp",
-  "usage": {"currency": "EUR", "price": "0.0333"}
-}

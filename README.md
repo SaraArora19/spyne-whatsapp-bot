@@ -194,14 +194,6 @@ Point your provider's webhook at `<PUBLIC_BASE_URL>/vonage/inbound` and
 (Meta). `PUBLIC_BASE_URL` must be publicly reachable — it's also the URL
 WhatsApp uses to fetch the finished image.
 
-## Testing
-
-```bash
-python -m unittest discover -s tests -v   # all mocked, no network
-python test_pipeline.py [folder]          # runs the pipeline over samples/,
-                                          # writes targets + captions to out/
-```
-
 ## Known limitations
 
 - **Gemini free-tier rate limit** (5 req/min) caps throughput at roughly

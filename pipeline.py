@@ -21,7 +21,7 @@ from rembg.bg import post_process
 from scipy import ndimage  # already a rembg dependency
 
 # rembg's default ("bria-rmbg") is CC BY-NC (non-commercial) and needs
-# several GB of RAM per call. Compared on the samples (samples/compare/):
+# several GB of RAM per call. Compared on sample car photos:
 # isnet-general-use kept the tyre corner and mirrors that birefnet-general-lite
 # trimmed, and runs ~1 s/image vs ~8 s on this CPU.
 REMBG_MODEL = "isnet-general-use"
