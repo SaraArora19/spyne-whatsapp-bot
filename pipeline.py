@@ -111,7 +111,8 @@ def rotate_image(img, degrees_cw):
 
 
 def process_image_with_stats(input_path, output_path=None, enhance=None,
-                             force_interior=False, force_exterior=False, rotate=0):
+                             force_interior=False, force_exterior=False, rotate=0,
+                             keep_background=False):
     """Like process_image, but also returns a stats dict:
     shot_type, borders_touched, cut_at_bottom, coverage, semi_transparent,
     and mean HSV saturation of the car pixels: sat_before (original),
@@ -130,12 +131,20 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         still limited to the car mask.
     rotate: clockwise degrees (0/90/180/270) applied right after loading,
         e.g. from the vision model's "rotation" field.
+    keep_background: never apply the studio background (no cutout, no
+        shadow, no crop): the original background and framing are kept, as
+        when the studio is skipped. Unlike force_interior, the shot is still
+        classified as usual and the enhancement stays limited to the car mask
+        for exteriors. An exterior that would have got the studio has
+        stats["studio_skipped"] = "requested".
 
     Any exterior also has to pass the mask-quality gate (largest component
     >= MIN_LARGEST_COMPONENT of the mask, solidity >= MIN_SOLIDITY, at most
     MAX_SEMI_TRANSPARENT of the mask semi-transparent) to get the studio
     background; otherwise the original background is kept.
-    stats["studio_skipped"] says why: "cut off", "mask quality" or "no car mask".
+    stats["studio_skipped"] says why: "cut off", "mask quality", "no car mask"
+    or "requested" (keep_background). stats["background"] is "studio" or
+    "original": what the output actually has.
     """
     if output_path is None:
         stem = os.path.splitext(input_path)[0]
@@ -177,7 +186,13 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         stats["shot_type"] = INTERIOR
         stats["studio_skipped"] = "mask quality"
 
-    if stats["shot_type"] == INTERIOR:
+    studio = stats["shot_type"] == EXTERIOR
+    if studio and keep_background:
+        studio = False
+        stats["studio_skipped"] = "requested"
+    stats["background"] = "studio" if studio else "original"
+
+    if not studio:
         weights = np.ones(rgb.shape[:2], dtype=bool)
         balanced, corrected = _correct_lighting(rgb, weights)
         if enhance:

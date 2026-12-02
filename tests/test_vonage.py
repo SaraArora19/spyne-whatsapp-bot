@@ -47,7 +47,16 @@ ISSUE_TEXT = "Fix before reconditioning:\n- Dent, front door [moderate]: needs r
 STUDIO_CAPTION = "Target preview."
 BOTH_CAPTION = ("Target preview. To reach this, fix:\n"
                 "- Dent, front door [moderate]: needs repair (not shown fixed)")
-MAKE_RESULT = (OUT, "caption is rebuilt by common", {"tip": None})
+MAKE_RESULT = (OUT, "caption is rebuilt by common", {"tip": None, "background": "studio"})
+NAT_OUT = os.path.join(common.OUTPUT_DIR, "abc_natural.jpg")
+NAT_URL = "https://bot.example.com/static/outputs/abc_natural.jpg"
+NATURAL_CAPTION = ("Target preview (natural lighting). To reach this, fix:\n"
+                   "- Dent, front door [moderate]: needs repair (not shown fixed)")
+NAT_RESULT = (NAT_OUT, "caption is rebuilt by common", {"tip": None, "background": "original"})
+
+
+def fake_make(input_path, analysis=None, keep_background=False):
+    return NAT_RESULT if keep_background else MAKE_RESULT
 
 
 class SyncExecutor:
@@ -162,7 +171,7 @@ class VonageWebhookTests(unittest.TestCase):
 
     def test_reply_1_studio(self):
         self.assertEqual(self.photo_then("1"), 200)
-        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS)
+        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS, keep_background=False)
         self.send_image.assert_called_once_with(SENDER, OUT_URL, STUDIO_CAPTION)
         self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.WORKING_MESSAGE, common.MORE_HINT])
         self.assertTrue(common.PENDING.has(SENDER))
@@ -176,12 +185,12 @@ class VonageWebhookTests(unittest.TestCase):
 
     def test_reply_3_both(self):
         self.photo_then("3")
-        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS)
+        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS, keep_background=False)
         self.send_image.assert_called_once_with(SENDER, OUT_URL, BOTH_CAPTION)
 
     def test_reply_word_both(self):
         self.photo_then("Both please")
-        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS)
+        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS, keep_background=False)
         self.send_image.assert_called_once_with(SENDER, OUT_URL, BOTH_CAPTION)
 
     def test_invalid_reply_resends_menu(self):
@@ -198,7 +207,7 @@ class VonageWebhookTests(unittest.TestCase):
         self.photo_then("2")
         self.post("/vonage/inbound", text("1"))
         self.analyse.assert_called_once_with(self.in_path)
-        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS)
+        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS, keep_background=False)
         self.send_image.assert_called_once_with(SENDER, OUT_URL, STUDIO_CAPTION)
         self.assertNotIn(common.NOT_IMAGE_MESSAGE, self.texts())
 
@@ -224,6 +233,41 @@ class VonageWebhookTests(unittest.TestCase):
         self.assertEqual(self.texts().count(ISSUE_TEXT), 2)
         self.assertEqual(self.send_image.call_args_list, [mock.call(SENDER, OUT_URL, BOTH_CAPTION)] * 2)
 
+    # --- option 4: natural lighting --------------------------------------------
+
+    def test_reply_4_natural_lighting(self):
+        self.make.side_effect = fake_make
+        self.photo_then("4")
+        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS, keep_background=True)
+        self.send_image.assert_called_once_with(SENDER, NAT_URL, NATURAL_CAPTION)
+        self.assertEqual(self.texts()[-1], common.MORE_HINT)
+
+    def test_4_after_2_does_not_call_gemini_again(self):
+        self.make.side_effect = fake_make
+        self.photo_then("2")
+        self.post("/vonage/inbound", text("4"))
+        self.analyse.assert_called_once()
+        self.make.assert_called_once_with(self.in_path, analysis=ANALYSIS, keep_background=True)
+
+    def test_repeating_4_resends_cached_result(self):
+        self.make.side_effect = fake_make
+        self.photo_then("4")
+        self.post("/vonage/inbound", text("4"))
+        self.make.assert_called_once()
+        self.assertEqual(self.send_image.call_args_list, [mock.call(SENDER, NAT_URL, NATURAL_CAPTION)] * 2)
+
+    def test_1_4_in_one_reply(self):
+        self.make.side_effect = fake_make
+        self.photo_then("1 4")
+        self.analyse.assert_called_once()
+        self.assertEqual(self.send_image.call_args_list, [mock.call(SENDER, OUT_URL, STUDIO_CAPTION),
+                                                          mock.call(SENDER, NAT_URL, NATURAL_CAPTION)])
+
+    def test_number_in_sentence_is_not_option_4(self):
+        self.photo_then("I have 4 cars")
+        self.make.assert_not_called()
+        self.assertEqual(self.texts()[-1], common.MENU_MESSAGE)
+
     # --- expiry and replacement ------------------------------------------------
 
     def test_pending_photo_expires(self):
@@ -248,7 +292,7 @@ class VonageWebhookTests(unittest.TestCase):
         self.clock.t += 5
         self.post("/vonage/inbound", image(url="https://api-us.nexmo.com/v3/media/second"))
         self.post("/vonage/inbound", text("1"))
-        self.make.assert_called_once_with("in_second.jpg", analysis=ANALYSIS)
+        self.make.assert_called_once_with("in_second.jpg", analysis=ANALYSIS, keep_background=False)
         self.assertEqual([c[0][0] for c in self.analyse.call_args_list], ["in_first.jpg", "in_second.jpg"])
 
     def test_duplicate_uuid_ignored(self):
@@ -282,7 +326,7 @@ class VonageWebhookTests(unittest.TestCase):
 
     def test_refurb_error(self):
         self.make.side_effect = RefurbError("service busy")
-        self.photo_then("3")
+        self.photo_then("1")
         self.assertIn("service busy", self.send_text.call_args_list[-1][0][1])
 
     # --- status -------------------------------------------------------------

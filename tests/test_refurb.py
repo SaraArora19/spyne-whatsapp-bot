@@ -144,6 +144,38 @@ class AnalyseOnceTests(unittest.TestCase):
             if os.path.exists(out):
                 os.remove(out)
 
+    def test_natural_lighting_target(self):
+        out = self.path + "_natural.jpg"
+        try:
+            with self.fake_pipeline(), mock.patch.object(refurb, "_analyse") as analyse:
+                process = sys.modules["pipeline"].process_image_with_stats
+                default = process.side_effect
+                # Even if the pipeline reports a cut-off car, option 4 gets no tip.
+                process.side_effect = lambda *a, **k: (
+                    default(*a, **k)[0], {**default(*a, **k)[1], "studio_skipped": "cut off",
+                                          "background": "original"})
+                path, caption, info = refurb.make_target_image_with_info(
+                    self.path, out, analysis=self.ANALYSIS, keep_background=True)
+            analyse.assert_not_called()
+            self.assertTrue(process.call_args.kwargs["keep_background"])
+            self.assertEqual(path, out)
+            self.assertEqual(caption, "Target preview (natural lighting). To reach this, fix:\n"
+                                      "- Scratch, rear bumper [minor]\n"
+                                      "- Dent, front door [moderate]: needs repair (not shown fixed)")
+            self.assertEqual((info["tip"], info["background"]), (None, "original"))
+            self.assertEqual(caption, refurb.target_caption(self.ANALYSIS, natural=True))
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    def test_natural_caption_never_has_tip(self):
+        self.assertEqual(refurb.target_caption(None, tip=refurb.CUT_OFF_TIP, natural=True)[:60],
+                         "Target preview (natural lighting). Issue list unavailable (t")
+        self.assertNotIn(refurb.CUT_OFF_TIP,
+                         refurb.target_caption(self.ANALYSIS, tip=refurb.CUT_OFF_TIP, natural=True))
+        self.assertEqual(refurb.target_caption(self.ANALYSIS, with_issues=False, natural=True),
+                         "Target preview (natural lighting).")
+
     def test_not_car_analysis_builds_nothing(self):
         with self.fake_pipeline() as _:
             path, caption, info = refurb.make_target_image_with_info(

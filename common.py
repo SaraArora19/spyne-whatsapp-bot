@@ -4,13 +4,14 @@ configuration, dealer-facing messages, duplicate tracking, downloads, the
 
 Conversation (per sender):
   photo           -> downloaded at once, kept as the pending photo, menu sent
-  "1" / "2" / "3" -> that option runs on the pending photo, which is kept, so
+  "1".."4"        -> that option runs on the pending photo, which is kept, so
   (or several,       later replies can ask for more without re-uploading;
-  "1 2", "1,3")      3 means 1 + 2
+  "1 2", "1 4")      3 means 1 + 2; 4 (natural lighting) is separate
   other text      -> menu again if a photo is pending, else a photo request
-Each pending photo caches the Gemini analysis, the target image and the issue
-list, so a later choice never repeats work (or Gemini calls) and asking for
-the same option again resends the cached result. Pending photos live in
+Each pending photo caches the Gemini analysis, the studio and natural-lighting
+target images and the issue list, so a later choice never repeats work (or
+Gemini calls) and asking for the same option again resends the cached
+result. Pending photos live in
 memory only (lost on restart, not shared between processes) and expire
 PENDING_TTL seconds after they were last used.
 """
@@ -41,10 +42,11 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 MENU_MESSAGE = ("Got your photo. What do you need?\n"
                 "1 - Studio-finish target image\n"
-                "2 - Issue list only (what to fix before reconditioning)\n"
-                "3 - Both\n"
-                "Reply 1, 2 or 3. You can reply with several, like 1 2.")
-MORE_HINT = "Reply 1, 2 or 3 for more on this photo, or send a new photo."
+                "2 - Issue list only\n"
+                "3 - Both (studio image + issue list)\n"
+                "4 - Natural-lighting target image (original background, no studio)\n"
+                "Reply with one or several, like 1 4.")
+MORE_HINT = "Reply 1, 2, 3 or 4 for more on this photo, or send a new photo."
 WORKING_MESSAGE = "Working on your target preview… (about 30–60 s)"
 ISSUES_WORKING_MESSAGE = "Checking your photo for issues… (about 10–20 s)"
 NOT_IMAGE_MESSAGE = "Please send a photo of the car."
@@ -54,10 +56,13 @@ GENERIC_ERROR_MESSAGE = ("Sorry, something went wrong while processing your phot
 SEND_ERROR_MESSAGE = ("Your target preview is ready, but I couldn't send the image. "
                       "Please send the photo again.")
 
-# Options, by menu number. A choice is a set of options; 3 means both.
-STUDIO, ISSUES = "studio", "issues"
-NUMBER_OPTIONS = {"1": {STUDIO}, "2": {ISSUES}, "3": {STUDIO, ISSUES}}
-FAILED_ACTION = {STUDIO: "make a target preview", ISSUES: "check your photo"}
+# Options, by menu number. A choice is a set of options; 3 means 1 + 2 and
+# 4 (natural lighting: original background, no studio) is separate.
+STUDIO, ISSUES, NATURAL = "studio", "issues", "natural"
+ALL_OPTIONS = frozenset({STUDIO, ISSUES, NATURAL})
+NUMBER_OPTIONS = {"1": {STUDIO}, "2": {ISSUES}, "3": {STUDIO, ISSUES}, "4": {NATURAL}}
+FAILED_ACTION = {STUDIO: "make a target preview", NATURAL: "make a natural-lighting preview",
+                 ISSUES: "check your photo"}
 
 CAPTION_LIMIT = 1024  # WhatsApp image caption limit
 TEXT_LIMIT = 4096
@@ -103,14 +108,16 @@ class SeenIds:
 class PhotoSession:
     """One pending photo and everything already worked out for it.
 
-    The cache fields (analysis, target, issue_text) are only written by the
-    one job that is draining this session's queue (`running`), so a photo
-    never has two jobs, and never two Gemini calls, at the same time."""
+    The cache fields (analysis, target, natural, issue_text) are only written
+    by the one job that is draining this session's queue (`running`), so a
+    photo never has two jobs, and never two Gemini calls, at the same time."""
 
     def __init__(self, path, received_at, now):
         self.path, self.received_at, self.last_used = path, received_at, now
         self.analysis = None    # refurb.analyse_photo() result, once it succeeded
-        self.target = None      # (output_path or None for not-a-car, tip) once built
+        # Built images, as (output_path or None for not-a-car, tip, background):
+        self.target = None      # option 1, studio (may have fallen back to "original")
+        self.natural = None     # option 4, original background on purpose
         self.issue_text = None  # the issue list message, once analysis succeeded
         self.queue = []         # choices waiting for the job: (message_id, options, send_text, send_image)
         self.running = False    # a job is draining `queue`
@@ -207,32 +214,42 @@ PENDING = PendingPhotos()
 _STUDIO_WORDS = {"studio", "target", "image", "picture", "preview", "finish"}
 _ISSUE_WORDS = {"issue", "issues", "list", "problem", "problems", "defects", "fix", "report"}
 _BOTH_WORDS = {"both", "all", "everything"}
-# Words that may sit between option numbers ("1 and 3", "options 1, 2 please").
+_NATURAL_WORDS = {"natural", "original", "outdoor", "outdoors"}
+# Generic words that only mean "studio" when no natural-lighting word is there
+# ("natural image" is option 4 alone).
+_GENERIC_IMAGE_WORDS = {"target", "image", "picture", "preview", "finish"}
+_NEGATIONS = {"no", "not", "without"}  # "no studio": the next word doesn't count
+# Words that may sit between option numbers ("1 and 3", "options 1, 4 please").
 _FILLER_WORDS = {"and", "or", "plus", "also", "then", "with", "option", "options", "number",
-                 "please", "pls", "only", "the", "me", "send", "want", "need", "give"}
+                 "please", "pls", "only", "the", "me", "send", "want", "need", "give",
+                 "lighting", "light", "background"}
 
 
 def parse_choices(text):
     """Map the dealer's reply to the set of options it asks for (a subset of
-    {"studio", "issues"}), or None. Every option mentioned counts:
-    "1 2", "1,2", "1 and 3", "3️⃣", "option 2", "studio and issues", "both".
-    3 means {studio, issues}. Numbers in ordinary sentences ("I have 3 cars
-    to do today") are ignored."""
+    {"studio", "issues", "natural"}), or None. Every option mentioned counts:
+    "1 2", "1,2", "1 and 3", "1 4", "3️⃣", "option 2", "studio and issues",
+    "both", "natural". 3 means {studio, issues}; 4 is {natural}. Numbers in
+    ordinary sentences ("I have 4 cars to do today") are ignored."""
     words = re.findall(r"[a-z0-9]+", (text or "").lower())
     if not words:
         return None
     options = set()
     numbers = [w for w in words if w in NUMBER_OPTIONS]
-    keywords = _STUDIO_WORDS | _ISSUE_WORDS | _BOTH_WORDS
+    keywords = _STUDIO_WORDS | _ISSUE_WORDS | _BOTH_WORDS | _NATURAL_WORDS | _NEGATIONS
     if numbers and (words[0] in NUMBER_OPTIONS or len(words) <= 3
                     or all(w in NUMBER_OPTIONS or w in _FILLER_WORDS or w in keywords
                            for w in words)):
         for number in numbers:
             options |= NUMBER_OPTIONS[number]
-    found = set(words)
+    found = {w for i, w in enumerate(words) if i == 0 or words[i - 1] not in _NEGATIONS}
+    natural = bool(found & _NATURAL_WORDS)
+    studio_words = _STUDIO_WORDS - _GENERIC_IMAGE_WORDS if natural else _STUDIO_WORDS
+    if natural:
+        options.add(NATURAL)
     if found & _BOTH_WORDS:
         options |= {STUDIO, ISSUES}
-    if found & _STUDIO_WORDS:
+    if found & studio_words:
         options.add(STUDIO)
     if found & _ISSUE_WORDS:
         options.add(ISSUES)
@@ -348,71 +365,119 @@ def run_photo_jobs(to, session):
         PENDING.touch(session)
 
 
+
+
+def _cached_image(session, kind):
+    """The cached (output_path, tip, background) for STUDIO or NATURAL, or
+    None. A studio image that fell back to the original background (mask
+    gate, cut-off car, interior) is exactly what NATURAL asks for, so it is
+    reused instead of being built again."""
+    if kind == STUDIO:
+        return session.target
+    if session.natural is None and session.target and session.target[0] \
+            and session.target[2] == "original":
+        session.natural = session.target
+    return session.natural
+
+
+def _build_image(session, kind):
+    """Build and cache the STUDIO or NATURAL target with the cached analysis
+    (no Gemini call). Raises what make_target_image_with_info raises."""
+    output_path, _, info = make_target_image_with_info(session.path, analysis=session.analysis,
+                                                       keep_background=(kind == NATURAL))
+    entry = (output_path, info.get("tip"), info.get("background"))
+    if kind == STUDIO:
+        session.target = entry
+    else:
+        session.natural = entry
+    return entry
+
+
 def run_choice(message_id, to, session, options, send_text, send_image):
     """Work out what is missing for `options` on the session's photo (the
-    analysis and/or the target image), cache it, and send the result. Work
-    already cached is never repeated: the same option asked again just
+    analysis and/or the target images), cache it, and send the results.
+    Work already cached is never repeated: the same option asked again just
     resends it. Every failure ends with a short message to the dealer and a
     full log entry.
 
-    options: {"studio"} = target image, short caption; {"issues"} = issue
-    list text only (no image processing); both = target image with the issue
-    list as caption. send_text(to, body) and send_image(to, link, caption)
-    are the provider's send functions."""
+    options (any mix):
+      "studio"  = studio target image (short caption, or the issue list as
+                  caption when "issues" is chosen too: option 3)
+      "natural" = natural-lighting target, original background kept, with
+                  the issue list as caption (short caption if the studio
+                  image in this same reply already carried the list)
+      "issues"  = issue list; sent as text only if no image in this reply
+                  carried it
+    send_text(to, body) and send_image(to, link, caption) are the provider's
+    send functions."""
     options = frozenset(options)
-    if not options or not options <= {STUDIO, ISSUES}:
+    if not options or not options <= ALL_OPTIONS:
         raise ValueError(f"unknown options {sorted(options)!r}")
-    wants_image, wants_issues = STUDIO in options, ISSUES in options
-    need_image = wants_image and session.target is None
+    images = [kind for kind in (STUDIO, NATURAL) if kind in options]
+    missing = [kind for kind in images if _cached_image(session, kind) is None]
     # The analysis is retried only if it failed before; a success is reused.
-    need_analysis = session.analysis is None and (wants_issues or need_image)
+    need_analysis = session.analysis is None and (ISSUES in options or bool(missing))
     label = "+".join(sorted(options))
 
-    if need_image or need_analysis:
-        safe_send(send_text, to, WORKING_MESSAGE if need_image else ISSUES_WORKING_MESSAGE)
-        try:
-            started = time.perf_counter()
-            if need_analysis:
-                session.analysis = analyse_photo(session.path)  # None if unavailable
-            if need_image:
-                output_path, _, info = make_target_image_with_info(session.path,
-                                                                   analysis=session.analysis)
-                session.target = (output_path, info.get("tip"))
-            log.info("%s job for %s done in %.1fs -> %s", label, message_id,
-                     time.perf_counter() - started, session.target and session.target[0])
-        except RefurbError as exc:
-            log.warning("%s job failed for %s: %s", label, message_id, exc)
-            action = FAILED_ACTION[STUDIO if need_image else ISSUES]
-            safe_send(send_text, to, f"Sorry, I couldn't {action}: {exc}")
-            return
-        except Exception:
-            log.exception("%s job failed for %s", label, message_id)
-            safe_send(send_text, to, GENERIC_ERROR_MESSAGE)
-            return
+    if missing or need_analysis:
+        safe_send(send_text, to, WORKING_MESSAGE if missing else ISSUES_WORKING_MESSAGE)
     else:
         log.info("%s for %s: resending cached result", label, message_id)
+    if need_analysis:
+        try:
+            session.analysis = analyse_photo(session.path)  # None if unavailable
+        except Exception:
+            log.exception("analysis failed for %s", message_id)
+            safe_send(send_text, to, GENERIC_ERROR_MESSAGE)
+            return
+    if session.analysis is not None:
+        if session.analysis["shot_type"] == "not_car":  # no point offering more
+            safe_send(send_text, to, NOT_CAR_MESSAGE)
+            return
+        if session.issue_text is None:
+            session.issue_text = issue_list_text(session.analysis)
 
-    if session.analysis is not None and session.issue_text is None:
-        session.issue_text = issue_list_text(session.analysis)
+    delivered = issues_delivered = False
+    for kind in images:
+        entry = _cached_image(session, kind)
+        if entry is None:
+            try:
+                started = time.perf_counter()
+                entry = _build_image(session, kind)
+                log.info("%s image for %s done in %.1fs -> %s (%s background)", kind, message_id,
+                         time.perf_counter() - started, entry[0], entry[2])
+            except RefurbError as exc:
+                log.warning("%s image failed for %s: %s", kind, message_id, exc)
+                safe_send(send_text, to, f"Sorry, I couldn't {FAILED_ACTION[kind]}: {exc}")
+                continue
+            except Exception:
+                log.exception("%s image failed for %s", kind, message_id)
+                safe_send(send_text, to, GENERIC_ERROR_MESSAGE)
+                continue
+        output_path, tip, _ = entry
+        if output_path is None:  # not a car (analysis said so when the image was built)
+            safe_send(send_text, to, NOT_CAR_MESSAGE)
+            return
+        if kind == STUDIO:
+            with_issues = ISSUES in options
+        else:
+            with_issues = not issues_delivered
+        caption = target_caption(session.analysis, tip, with_issues=with_issues,
+                                 natural=(kind == NATURAL))
+        image_caption, overflow = split_caption(caption)
+        try:
+            send_image(to, public_url(output_path), image_caption)
+        except Exception:
+            log.exception("sending %s image failed for %s", kind, message_id)
+            safe_send(send_text, to, SEND_ERROR_MESSAGE)
+            continue
+        if overflow:
+            safe_send(send_text, to, caption)  # the full issue list
+        delivered = True
+        issues_delivered = issues_delivered or with_issues
 
-    if not wants_image:
+    if ISSUES in options and not issues_delivered:
         safe_send(send_text, to, session.issue_text or issue_list_text(None))
-        if not (session.analysis and session.analysis["shot_type"] == "not_car"):
-            safe_send(send_text, to, MORE_HINT)
-        return
-
-    output_path, tip = session.target
-    if output_path is None:  # not a car photo: no point offering more
-        safe_send(send_text, to, NOT_CAR_MESSAGE)
-        return
-    caption = target_caption(session.analysis, tip, with_issues=wants_issues)
-    image_caption, overflow = split_caption(caption)
-    try:
-        send_image(to, public_url(output_path), image_caption)
-    except Exception:
-        log.exception("sending image failed for %s", message_id)
-        safe_send(send_text, to, SEND_ERROR_MESSAGE)
-        return
-    if overflow:
-        safe_send(send_text, to, caption)  # the full issue list
-    safe_send(send_text, to, MORE_HINT)
+        delivered = True
+    if delivered:
+        safe_send(send_text, to, MORE_HINT)

@@ -16,17 +16,20 @@ team, not a customer-facing before/after.
    ```
    Got your photo. What do you need?
    1 - Studio-finish target image
-   2 - Issue list only (what to fix before reconditioning)
-   3 - Both
-   Reply 1, 2 or 3. You can reply with several, like 1 2.
+   2 - Issue list only
+   3 - Both (studio image + issue list)
+   4 - Natural-lighting target image (original background, no studio)
+   Reply with one or several, like 1 4.
    ```
 
 3. **Dealer replies.**
-   - `1`, `2` or `3` (also words such as *studio*, *issues*, *both*): that
-     option runs on the pending photo. Several can go in one reply —
-     `1 2`, `1,2`, `1 and 3`, `studio and issues` — and `3` means `1` + `2`;
-     if the reply adds up to both, the combined result (image + issue
-     caption) is sent once.
+   - `1` to `4` (also words: *studio*, *issues*, *both*, and *natural* /
+     *original* / *outdoor* for `4`): that option runs on the pending
+     photo. Several can go in one reply — `1 2`, `1,2`, `1 and 3`, `1 4`,
+     `4 2`, `3 4`, `studio and issues`. `3` means `1` + `2`; `4` is
+     separate. If the reply adds up to `1` + `2`, the combined result
+     (studio image + issue caption) is sent once. Numbers inside ordinary
+     sentences ("I have 4 cars") are ignored.
    - Anything else while a photo is pending: the menu is sent again.
    - Text with no pending photo (or after it expired): "Please send a photo of the car."
 4. **Options**
@@ -34,16 +37,32 @@ team, not a customer-facing before/after.
      plus a tip when the photo cuts the car off).
    - `2` Issues: Gemini analysis only, sent as text — no background removal,
      OpenCV fixes or studio background, so it is fast.
-   - `3` Both: the target image with the issue list as its caption.
-5. **After each result** the bot adds: "Reply 1, 2 or 3 for more on this
+   - `3` Both: the studio target image with the issue list as its caption.
+   - `4` Natural lighting: the same Gemini analysis, targeted OpenCV fixes
+     and detailing on the car, but **no** cutout, studio background or
+     shadow — the original background and framing are kept (nothing
+     cropped; rotation still applies). Caption: "Target preview (natural
+     lighting)." plus the issue list (dents / broken parts marked "needs
+     repair"), and never the "send a full-car photo" tip, since nothing was
+     skipped by mistake. Implemented as `keep_background=True` on
+     `pipeline.process_image_with_stats` (stats: `studio_skipped="requested"`,
+     `background="original"`); unlike `force_interior` it keeps the
+     enhancement inside the car mask.
+   - The issue list goes out **once per reply**: `4 2` sends just the
+     natural image with the list as caption; `3 4` puts the list on the
+     studio image and gives the natural image the short caption.
+5. **After each result** the bot adds: "Reply 1, 2, 3 or 4 for more on this
    photo, or send a new photo." The photo is **kept**, so the dealer can
-   reply `2` and later `1` without uploading it again.
+   reply `2` and later `1` or `4` without uploading it again.
 
 **One photo, several choices.** Each pending photo caches its Gemini
-analysis, its target image and its issue-list text. A later choice only
-does the work that is still missing — `2` then `1` runs the Gemini analysis
-once and reuses it for the image — and asking for the same option again
-resends the cached result instead of recomputing. This matters because
+analysis, its studio image, its natural-lighting image (separately) and its
+issue-list text. A later choice only does the work that is still missing —
+`2` then `1` or `4` runs the Gemini analysis once and reuses it for the
+image — and asking for the same option again resends the cached result
+instead of recomputing. If option `1` already fell back to the original
+background (mask gate failed, car cut off, interior), option `4` reuses that
+same image instead of building it again. This matters because
 Gemini's free tier allows only about 5 requests a minute. A failed analysis
 is not cached, so the next choice retries it. Choices that arrive while a
 job is still running on the same photo are queued for that job, so two
@@ -53,9 +72,9 @@ A pending photo expires 15 minutes after it was last used (the timer
 restarts on every choice); a new photo from the same sender replaces it and
 its cached results. The conversation logic is shared by both providers in
 `common.py` (`accept_photo`, `accept_text`, `parse_choices`, `run_choice`,
-`PendingPhotos`); `refurb.py` exposes `analyse_photo`, `issue_list_text`
-and `make_target_image_with_info(..., analysis=...)` so the analysis can be
-run once and reused.
+`PendingPhotos`); `refurb.py` exposes `analyse_photo`, `issue_list_text`,
+`target_caption` and `make_target_image_with_info(..., analysis=...,
+keep_background=...)` so the analysis can be run once and reused.
 
 **Measured on the live demo run:** image processing (Gemini analysis +
 OpenCV fixes) took **9.5 s**; the reply was sent **~11.5 s** after the photo
@@ -101,8 +120,9 @@ refurb.py: analyse_photo() once, then make_target_image_with_info()
       │    (scratch inpainting, mud/tyre cleanup, dirt/paint smoothing)
       ├─ detailing.py — car-mask-only white balance, CLAHE, vibrance, gloss
       └─ pipeline.py — background removal (rembg) + studio background
-           (only when the mask-quality gate passes; otherwise the original
-           background is kept and only targeted fixes + detailing run)
+           (only when the mask-quality gate passes and option 4 didn't ask
+           to keep the background; otherwise the original background is
+           kept and only targeted fixes + detailing run)
       │
       ▼
 Reply sent back via WhatsApp: target image, issue list, or both

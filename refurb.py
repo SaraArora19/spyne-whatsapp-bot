@@ -69,6 +69,7 @@ DEFAULT_429_WAIT = 15  # if the error doesn't say how long to wait
 MAX_429_WAIT = 90  # never block longer than this on one wait
 RETRYABLE = {429, 500, 502, 503, 504}
 LABEL_TEXT = "Target preview"
+NATURAL_LABEL = "Target preview (natural lighting)"  # caption only; the image label stays LABEL_TEXT
 NOT_CAR_MESSAGE = (
     "This doesn't look like a car photo. Please send a photo of the car "
     "(exterior or interior)."
@@ -183,17 +184,19 @@ class RefurbError(Exception):
 ANALYSE = object()
 
 
-def make_target_image(input_path, output_path=None, with_issues=True, analysis=ANALYSE):
+def make_target_image(input_path, output_path=None, with_issues=True, analysis=ANALYSE,
+                      keep_background=False):
     """Return (output_path, caption). output_path is None for non-car photos.
 
     By default the result is written next to the input as <name>_target.jpg.
     with_issues=False gives the short caption "Target preview." (plus the
-    cut-off tip when it applies) instead of the issue list. `analysis`: see
-    make_target_image_with_info.
+    cut-off tip when it applies) instead of the issue list. `analysis` and
+    `keep_background`: see make_target_image_with_info.
     """
     output_path, caption, _ = make_target_image_with_info(input_path, output_path,
                                                           with_issues=with_issues,
-                                                          analysis=analysis)
+                                                          analysis=analysis,
+                                                          keep_background=keep_background)
     return output_path, caption
 
 
@@ -222,12 +225,17 @@ def issue_list_text(analysis):
     return _caption(analysis["issues"], target=False)
 
 
-def target_caption(analysis, tip=None, with_issues=True):
+def target_caption(analysis, tip=None, with_issues=True, natural=False):
     """Caption for a target image built from `analysis` (None if it was
-    unavailable): the issue list, or the short caption if not with_issues."""
+    unavailable): the issue list, or the short caption if not with_issues.
+    natural=True words it for the natural-lighting target (original
+    background kept on purpose), which never gets the cut-off tip."""
+    label = NATURAL_LABEL if natural else LABEL_TEXT
+    if natural:
+        tip = None
     if not with_issues:
-        return _short_caption(tip)
-    return _caption(analysis["issues"] if analysis else None, tip=tip)
+        return _short_caption(tip, label=label)
+    return _caption(analysis["issues"] if analysis else None, tip=tip, label=label)
 
 
 def list_issues(input_path):
@@ -238,15 +246,20 @@ def list_issues(input_path):
 
 
 def make_target_image_with_info(input_path, output_path=None, scratch_reduction=None,
-                                with_issues=True, analysis=ANALYSE):
+                                with_issues=True, analysis=ANALYSE, keep_background=False):
     """Like make_target_image, plus an info dict for review:
     gemini_shot_type (None if analysis was unavailable), pipeline_shot_type,
     issues (validated, with normalised "box_2d"), fixes (what each targeted
-    fix did), scratches_filled (generic detailing scratch pass) and tip (the
-    cut-off tip for the caption, or None).
+    fix did), scratches_filled (generic detailing scratch pass), tip (the
+    cut-off tip for the caption, or None) and background ("studio" or
+    "original": what the image actually got).
 
     analysis: an analyse_photo() result to reuse (None = unavailable, build
-    without it); by default the analysis is run here."""
+    without it); by default the analysis is run here.
+    keep_background: the natural-lighting target: same fixes and detailing
+    on the car, but no studio background, cutout or shadow; the original
+    background and framing are kept. Caption "Target preview (natural
+    lighting)." and never the cut-off tip."""
     from pipeline import load_image, process_image_with_stats
 
     if scratch_reduction is None:
@@ -296,7 +309,7 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     _, stats = process_image_with_stats(
         input_path, output_path, enhance=enhance,
         force_interior=(shot_type == "interior"), force_exterior=(shot_type == "exterior"),
-        rotate=rotation,
+        rotate=rotation, keep_background=keep_background,
     )
     _add_label(load_image(output_path)).save(output_path, "JPEG", quality=92, optimize=True)
 
@@ -308,6 +321,7 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
         "mask_largest_frac": stats["mask_largest_frac"],
         "mask_solidity": stats["mask_solidity"],
         "studio_skipped": stats.get("studio_skipped"),
+        "background": stats.get("background"),
         "issues": issues or [],  # box_2d in the upright (rotated) frame
         "fixes": fixes_log,
         "scratches_filled": stats.get("scratches_filled", 0),
@@ -315,10 +329,12 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     # Exterior that couldn't get a studio background because the photo cuts
     # the car off (or the cutout was unreliable, which in practice is mostly
     # cut-off close-ups): tell the sender how to get a full studio target.
-    tip = CUT_OFF_TIP if (shot_type == "exterior"
+    tip = CUT_OFF_TIP if (shot_type == "exterior" and not keep_background
                           and info["studio_skipped"] in TIP_SKIP_REASONS) else None
     info["tip"] = tip
-    caption = _caption(issues, tip=tip) if with_issues else _short_caption(tip)
+    label = NATURAL_LABEL if keep_background else LABEL_TEXT
+    caption = (_caption(issues, tip=tip, label=label) if with_issues
+               else _short_caption(tip, label=label))
     return output_path, caption, info
 
 
@@ -628,25 +644,25 @@ def _add_label(img):
     return Image.alpha_composite(img, overlay).convert("RGB")
 
 
-def _short_caption(tip=None):
+def _short_caption(tip=None, label=LABEL_TEXT):
     """Caption for a target image sent without the issue list."""
-    return f"{LABEL_TEXT}." + (f"\n\n{tip}" if tip else "")
+    return f"{label}." + (f"\n\n{tip}" if tip else "")
 
 
-def _caption(issues, limit=1500, tip=None, target=True):
+def _caption(issues, limit=1500, tip=None, target=True, label=LABEL_TEXT):
     """Caption text; `tip` (if any) goes on its own line at the end and is
     never cut off by the WhatsApp length limit. target=False words it as a
     standalone issue list (no target image goes with it)."""
     suffix = f"\n\n{tip}" if tip else ""
     limit -= len(suffix)
-    prefix = "Target preview. " if target else ""
+    prefix = f"{label}. " if target else ""
     if issues is None:  # analysis step failed
         text = (f"{prefix}Issue list unavailable (the inspection service didn't "
                 "respond). Please inspect the car manually.")
     elif not issues:
         text = f"{prefix}No visible cosmetic issues found."
     else:
-        lines = ["Target preview. To reach this, fix:" if target
+        lines = [f"{label}. To reach this, fix:" if target
                  else "Fix before reconditioning:"]
         for i in issues:
             where = f", {i['location']}" if i["location"] else ""
