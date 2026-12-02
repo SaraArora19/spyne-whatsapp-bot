@@ -3,6 +3,11 @@
 make_target_image(input_path) -> (output_path, caption)
 list_issues(input_path) -> text   (issue list only: Gemini analysis, no image work)
 
+To run the Gemini analysis once and reuse it (the free tier allows about 5
+requests a minute): analysis = analyse_photo(path), then
+make_target_image_with_info(path, analysis=analysis), issue_list_text(analysis)
+and target_caption(analysis, tip, with_issues).
+
 "Gemini locates, OpenCV fixes":
 
 1. A Gemini vision model classifies the photo (exterior / interior / not_car)
@@ -174,64 +179,96 @@ class RefurbError(Exception):
     """Raised with a message that is safe to show to the user."""
 
 
-def make_target_image(input_path, output_path=None, with_issues=True):
+# Default for the `analysis` argument: run the Gemini analysis in the call.
+ANALYSE = object()
+
+
+def make_target_image(input_path, output_path=None, with_issues=True, analysis=ANALYSE):
     """Return (output_path, caption). output_path is None for non-car photos.
 
     By default the result is written next to the input as <name>_target.jpg.
     with_issues=False gives the short caption "Target preview." (plus the
-    cut-off tip when it applies) instead of the issue list.
+    cut-off tip when it applies) instead of the issue list. `analysis`: see
+    make_target_image_with_info.
     """
     output_path, caption, _ = make_target_image_with_info(input_path, output_path,
-                                                          with_issues=with_issues)
+                                                          with_issues=with_issues,
+                                                          analysis=analysis)
     return output_path, caption
 
 
-def list_issues(input_path):
-    """Issue list only, as message text: the Gemini analysis without
-    background removal, OpenCV fixes or the studio background. An analysis
-    failure does not raise: the text then says the list is unavailable."""
+def analyse_photo(input_path):
+    """Run the Gemini analysis once on the upright photo. Returns the analysis
+    dict (shot_type, ground_side, rotation, issues; boxes in the frame Gemini
+    saw), or None if it is unavailable (no API key, service error). Never
+    raises RefurbError, so callers can carry on without it."""
     img = ImageOps.exif_transpose(Image.open(input_path)).convert("RGB")  # as pipeline.load_image
     try:
         if not GEMINI_API_KEY:
             raise RefurbError("GEMINI_API_KEY is not set")
-        analysis = _analyse(_to_jpeg_bytes(img))
+        return _analyse(_to_jpeg_bytes(img))
     except RefurbError as exc:
-        print(f"[refurb] analysis unavailable for issue list: {exc}")
+        print(f"[refurb] analysis unavailable: {exc}")
+        return None
+
+
+def issue_list_text(analysis):
+    """The standalone issue list message for an analyse_photo() result
+    (None -> "Issue list unavailable ...")."""
+    if analysis is None:
         return _caption(None, target=False)
     if analysis["shot_type"] == "not_car":
         return NOT_CAR_MESSAGE
     return _caption(analysis["issues"], target=False)
 
 
+def target_caption(analysis, tip=None, with_issues=True):
+    """Caption for a target image built from `analysis` (None if it was
+    unavailable): the issue list, or the short caption if not with_issues."""
+    if not with_issues:
+        return _short_caption(tip)
+    return _caption(analysis["issues"] if analysis else None, tip=tip)
+
+
+def list_issues(input_path):
+    """Issue list only, as message text: the Gemini analysis without
+    background removal, OpenCV fixes or the studio background. An analysis
+    failure does not raise: the text then says the list is unavailable."""
+    return issue_list_text(analyse_photo(input_path))
+
+
 def make_target_image_with_info(input_path, output_path=None, scratch_reduction=None,
-                                with_issues=True):
+                                with_issues=True, analysis=ANALYSE):
     """Like make_target_image, plus an info dict for review:
     gemini_shot_type (None if analysis was unavailable), pipeline_shot_type,
     issues (validated, with normalised "box_2d"), fixes (what each targeted
-    fix did) and scratches_filled (generic detailing scratch pass)."""
+    fix did), scratches_filled (generic detailing scratch pass) and tip (the
+    cut-off tip for the caption, or None).
+
+    analysis: an analyse_photo() result to reuse (None = unavailable, build
+    without it); by default the analysis is run here."""
     from pipeline import load_image, process_image_with_stats
 
     if scratch_reduction is None:
         scratch_reduction = SCRATCH_REDUCTION
 
-    try:
-        if not GEMINI_API_KEY:
-            raise RefurbError("GEMINI_API_KEY is not set")
-        img = load_image(input_path)  # EXIF-corrected: boxes refer to this
-        analysis = _analyse(_to_jpeg_bytes(img))
+    if analysis is ANALYSE:
+        analysis = analyse_photo(input_path)
+    if analysis is not None:
         shot_type, rotation = analysis["shot_type"], analysis["rotation"]
         ground_side = analysis["ground_side"]
         # Boxes come in the frame Gemini saw; move them into the upright frame
         # that the pipeline will process.
         issues = [{**i, "box_2d": rotate_box(i["box_2d"], rotation)} for i in analysis["issues"]]
         gemini_shot = shot_type
-    except RefurbError as exc:
+    else:
         # Don't fail the job: detailing only, caption says no issue list.
-        print(f"[refurb] analysis unavailable, continuing without it: {exc}")
+        print("[refurb] no analysis, continuing without it")
         shot_type, issues, gemini_shot, rotation, ground_side = None, None, None, 0, None
     if shot_type == "not_car":
         return None, NOT_CAR_MESSAGE, {"gemini_shot_type": "not_car", "issues": issues or [],
-                                       "rotation": rotation, "ground_side": ground_side}
+                                       "rotation": rotation, "ground_side": ground_side,
+                                       "tip": None}
 
     if output_path is None:
         output_path = f"{os.path.splitext(input_path)[0]}_target.jpg"
@@ -280,6 +317,7 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
     # cut-off close-ups): tell the sender how to get a full studio target.
     tip = CUT_OFF_TIP if (shot_type == "exterior"
                           and info["studio_skipped"] in TIP_SKIP_REASONS) else None
+    info["tip"] = tip
     caption = _caption(issues, tip=tip) if with_issues else _short_caption(tip)
     return output_path, caption, info
 

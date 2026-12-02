@@ -70,6 +70,87 @@ class ListIssuesTests(unittest.TestCase):
         self.assertTrue(text.startswith("Issue list unavailable"), text)
 
 
+class AnalyseOnceTests(unittest.TestCase):
+    """analyse_photo() runs Gemini once; its result is reused by the issue
+    list, the captions and make_target_image_with_info (no second call)."""
+
+    ANALYSIS = {"shot_type": "exterior", "ground_side": "bottom", "rotation": 0,
+                "issues": [SCRATCH, DENT]}
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".jpg")
+        os.close(fd)
+        Image.new("RGB", (64, 48), (120, 120, 120)).save(self.path, "JPEG")
+        self.patches = [mock.patch.object(refurb, "GEMINI_API_KEY", "key")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        os.remove(self.path)
+
+    def fake_pipeline(self):
+        """A stand-in pipeline module: copies the input to the output."""
+        def process(input_path, output_path, **kwargs):
+            Image.open(input_path).convert("RGB").save(output_path, "JPEG")
+            return output_path, {"shot_type": "exterior", "mask_largest_frac": 1.0,
+                                 "mask_solidity": 1.0, "studio_skipped": None}
+
+        module = mock.Mock(load_image=lambda p: Image.open(p).convert("RGB"),
+                           process_image_with_stats=mock.Mock(side_effect=process))
+        return mock.patch.dict(sys.modules, {"pipeline": module})
+
+    def test_analyse_photo_returns_analysis_or_none(self):
+        with mock.patch.object(refurb, "_analyse", return_value=self.ANALYSIS) as analyse:
+            self.assertEqual(refurb.analyse_photo(self.path), self.ANALYSIS)
+        analyse.assert_called_once()
+        with mock.patch.object(refurb, "_analyse", side_effect=refurb.RefurbError("busy")):
+            self.assertIsNone(refurb.analyse_photo(self.path))
+
+    def test_issue_list_text_and_captions_from_one_analysis(self):
+        self.assertEqual(refurb.issue_list_text(self.ANALYSIS),
+                         "Fix before reconditioning:\n"
+                         "- Scratch, rear bumper [minor]\n"
+                         "- Dent, front door [moderate]: needs repair")
+        self.assertTrue(refurb.issue_list_text(None).startswith("Issue list unavailable"))
+        self.assertEqual(refurb.target_caption(self.ANALYSIS), refurb._caption([SCRATCH, DENT]))
+        self.assertEqual(refurb.target_caption(self.ANALYSIS, with_issues=False), "Target preview.")
+        self.assertTrue(refurb.target_caption(None).startswith("Target preview. Issue list unavailable"))
+
+    def test_make_target_image_reuses_given_analysis(self):
+        out = self.path + "_target.jpg"
+        try:
+            with self.fake_pipeline(), mock.patch.object(refurb, "_analyse") as analyse:
+                path, caption, info = refurb.make_target_image_with_info(
+                    self.path, out, analysis=self.ANALYSIS)
+            analyse.assert_not_called()
+            self.assertEqual(path, out)
+            self.assertEqual(caption, refurb.target_caption(self.ANALYSIS))
+            self.assertIsNone(info["tip"])
+            self.assertEqual(len(info["issues"]), 2)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    def test_make_target_image_with_no_analysis_skips_gemini(self):
+        out = self.path + "_target.jpg"
+        try:
+            with self.fake_pipeline(), mock.patch.object(refurb, "_analyse") as analyse:
+                _, caption, _ = refurb.make_target_image_with_info(self.path, out, analysis=None)
+            analyse.assert_not_called()
+            self.assertTrue(caption.startswith("Target preview. Issue list unavailable"))
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    def test_not_car_analysis_builds_nothing(self):
+        with self.fake_pipeline() as _:
+            path, caption, info = refurb.make_target_image_with_info(
+                self.path, analysis=dict(self.ANALYSIS, shot_type="not_car"))
+        self.assertEqual((path, caption, info["tip"]), (None, refurb.NOT_CAR_MESSAGE, None))
+
+
 class CaptionTests(unittest.TestCase):
     def test_target_caption_unchanged(self):
         self.assertEqual(refurb._caption([DENT]),

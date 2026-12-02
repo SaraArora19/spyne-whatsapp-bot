@@ -18,25 +18,44 @@ team, not a customer-facing before/after.
    1 - Studio-finish target image
    2 - Issue list only (what to fix before reconditioning)
    3 - Both
-   Reply 1, 2 or 3.
+   Reply 1, 2 or 3. You can reply with several, like 1 2.
    ```
 
 3. **Dealer replies.**
-   - `1`, `2` or `3` (also words such as *studio*, *issues*, *both*): the job
-     runs in that mode and the pending photo is cleared.
+   - `1`, `2` or `3` (also words such as *studio*, *issues*, *both*): that
+     option runs on the pending photo. Several can go in one reply —
+     `1 2`, `1,2`, `1 and 3`, `studio and issues` — and `3` means `1` + `2`;
+     if the reply adds up to both, the combined result (image + issue
+     caption) is sent once.
    - Anything else while a photo is pending: the menu is sent again.
    - Text with no pending photo (or after it expired): "Please send a photo of the car."
-4. **Modes**
+4. **Options**
    - `1` Studio: the target image with a short caption ("Target preview.",
      plus a tip when the photo cuts the car off).
    - `2` Issues: Gemini analysis only, sent as text — no background removal,
      OpenCV fixes or studio background, so it is fast.
    - `3` Both: the target image with the issue list as its caption.
+5. **After each result** the bot adds: "Reply 1, 2 or 3 for more on this
+   photo, or send a new photo." The photo is **kept**, so the dealer can
+   reply `2` and later `1` without uploading it again.
 
-A pending photo expires 15 minutes after it arrived; a new photo from the
-same sender replaces it. The conversation logic is shared by both providers
-in `common.py` (`accept_photo`, `accept_text`, `run_target_job`,
-`PendingPhotos`).
+**One photo, several choices.** Each pending photo caches its Gemini
+analysis, its target image and its issue-list text. A later choice only
+does the work that is still missing — `2` then `1` runs the Gemini analysis
+once and reuses it for the image — and asking for the same option again
+resends the cached result instead of recomputing. This matters because
+Gemini's free tier allows only about 5 requests a minute. A failed analysis
+is not cached, so the next choice retries it. Choices that arrive while a
+job is still running on the same photo are queued for that job, so two
+replies sent at nearly the same time never cause two Gemini calls.
+
+A pending photo expires 15 minutes after it was last used (the timer
+restarts on every choice); a new photo from the same sender replaces it and
+its cached results. The conversation logic is shared by both providers in
+`common.py` (`accept_photo`, `accept_text`, `parse_choices`, `run_choice`,
+`PendingPhotos`); `refurb.py` exposes `analyse_photo`, `issue_list_text`
+and `make_target_image_with_info(..., analysis=...)` so the analysis can be
+run once and reused.
 
 **Measured on the live demo run:** image processing (Gemini analysis +
 OpenCV fixes) took **9.5 s**; the reply was sent **~11.5 s** after the photo
@@ -72,9 +91,11 @@ WhatsApp (dealer)
       ▼
 Flask webhook (app.py / vonage_bot.py, shared logic in common.py)
       │   downloads the photo, replies with the 1/2/3 menu, then runs
-      │   the chosen mode in a background thread
+      │   the chosen option(s) in a background thread, caching the
+      │   results on the pending photo for follow-up choices
       ▼
-refurb.py: make_target_image() / list_issues() (mode 2: analysis only)
+refurb.py: analyse_photo() once, then make_target_image_with_info()
+           and/or issue_list_text() (option 2: analysis only)
       ├─ Gemini Vision analysis (shot type, issues, bounding boxes, rotation)
       ├─ targeted_fixes.py — per-issue OpenCV repairs inside each box
       │    (scratch inpainting, mud/tyre cleanup, dirt/paint smoothing)

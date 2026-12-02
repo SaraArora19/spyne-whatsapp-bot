@@ -4,10 +4,15 @@ configuration, dealer-facing messages, duplicate tracking, downloads, the
 
 Conversation (per sender):
   photo           -> downloaded at once, kept as the pending photo, menu sent
-  "1" / "2" / "3" -> job runs in that mode on the pending photo, which is cleared
+  "1" / "2" / "3" -> that option runs on the pending photo, which is kept, so
+  (or several,       later replies can ask for more without re-uploading;
+  "1 2", "1,3")      3 means 1 + 2
   other text      -> menu again if a photo is pending, else a photo request
-Pending photos live in memory only (lost on restart, not shared between
-processes) and expire after PENDING_TTL seconds.
+Each pending photo caches the Gemini analysis, the target image and the issue
+list, so a later choice never repeats work (or Gemini calls) and asking for
+the same option again resends the cached result. Pending photos live in
+memory only (lost on restart, not shared between processes) and expire
+PENDING_TTL seconds after they were last used.
 """
 
 import logging
@@ -22,7 +27,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 
-from refurb import RefurbError, list_issues, make_target_image
+from refurb import (NOT_CAR_MESSAGE, RefurbError, analyse_photo, issue_list_text,
+                    make_target_image_with_info, target_caption)
 
 load_dotenv()
 
@@ -37,7 +43,8 @@ MENU_MESSAGE = ("Got your photo. What do you need?\n"
                 "1 - Studio-finish target image\n"
                 "2 - Issue list only (what to fix before reconditioning)\n"
                 "3 - Both\n"
-                "Reply 1, 2 or 3.")
+                "Reply 1, 2 or 3. You can reply with several, like 1 2.")
+MORE_HINT = "Reply 1, 2 or 3 for more on this photo, or send a new photo."
 WORKING_MESSAGE = "Working on your target preview… (about 30–60 s)"
 ISSUES_WORKING_MESSAGE = "Checking your photo for issues… (about 10–20 s)"
 NOT_IMAGE_MESSAGE = "Please send a photo of the car."
@@ -47,18 +54,16 @@ GENERIC_ERROR_MESSAGE = ("Sorry, something went wrong while processing your phot
 SEND_ERROR_MESSAGE = ("Your target preview is ready, but I couldn't send the image. "
                       "Please send the photo again.")
 
-# Job modes, by menu number.
-MODES = {"1": "studio", "2": "issues", "3": "both"}
-WORKING_MESSAGES = {"studio": WORKING_MESSAGE, "issues": ISSUES_WORKING_MESSAGE,
-                    "both": WORKING_MESSAGE}
-FAILED_ACTION = {"studio": "make a target preview", "issues": "check your photo",
-                 "both": "make a target preview"}
+# Options, by menu number. A choice is a set of options; 3 means both.
+STUDIO, ISSUES = "studio", "issues"
+NUMBER_OPTIONS = {"1": {STUDIO}, "2": {ISSUES}, "3": {STUDIO, ISSUES}}
+FAILED_ACTION = {STUDIO: "make a target preview", ISSUES: "check your photo"}
 
 CAPTION_LIMIT = 1024  # WhatsApp image caption limit
 TEXT_LIMIT = 4096
 MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
 HTTP_TIMEOUT = 30
-PENDING_TTL = 15 * 60  # seconds a photo waits for the dealer's 1/2/3 reply
+PENDING_TTL = 15 * 60  # seconds a photo is kept after it was last used
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("whatsapp")
@@ -95,14 +100,31 @@ class SeenIds:
             self._ids.clear()
 
 
+class PhotoSession:
+    """One pending photo and everything already worked out for it.
+
+    The cache fields (analysis, target, issue_text) are only written by the
+    one job that is draining this session's queue (`running`), so a photo
+    never has two jobs, and never two Gemini calls, at the same time."""
+
+    def __init__(self, path, received_at, now):
+        self.path, self.received_at, self.last_used = path, received_at, now
+        self.analysis = None    # refurb.analyse_photo() result, once it succeeded
+        self.target = None      # (output_path or None for not-a-car, tip) once built
+        self.issue_text = None  # the issue list message, once analysis succeeded
+        self.queue = []         # choices waiting for the job: (message_id, options, send_text, send_image)
+        self.running = False    # a job is draining `queue`
+
+
 class PendingPhotos:
-    """The downloaded photo each sender has sent but not yet chosen a mode
-    for. In memory and thread-safe; entries expire `ttl` seconds after the
-    photo arrived. One per sender: a newer photo replaces the older one."""
+    """The downloaded photo each sender sent last, with its cached results.
+    In memory and thread-safe; an entry expires `ttl` seconds after it was
+    last used (stored or chosen from). One per sender: a newer photo
+    replaces the older one."""
 
     def __init__(self, ttl=PENDING_TTL, clock=time.time):
         self.ttl, self._clock = ttl, clock
-        self._photos = {}  # sender -> (path, received_at)
+        self._photos = {}  # sender -> PhotoSession
         self._lock = threading.Lock()
 
     def now(self):
@@ -110,7 +132,7 @@ class PendingPhotos:
 
     def _purge(self):
         now = self._clock()
-        for sender in [s for s, (_, t) in self._photos.items() if now - t > self.ttl]:
+        for sender in [s for s, p in self._photos.items() if now - p.last_used > self.ttl]:
             del self._photos[sender]
 
     def put(self, sender, path, received_at):
@@ -120,9 +142,9 @@ class PendingPhotos:
         with self._lock:
             self._purge()
             current = self._photos.get(sender)
-            if current and current[1] > received_at:
+            if current and current.received_at > received_at:
                 return False
-            self._photos[sender] = (path, received_at)
+            self._photos[sender] = PhotoSession(path, received_at, self._clock())
             return True
 
     def discard_older(self, sender, received_at):
@@ -130,7 +152,7 @@ class PendingPhotos:
         when a newer photo could not be downloaded)."""
         with self._lock:
             current = self._photos.get(sender)
-            if current and current[1] <= received_at:
+            if current and current.received_at <= received_at:
                 del self._photos[sender]
 
     def has(self, sender):
@@ -138,12 +160,42 @@ class PendingPhotos:
             self._purge()
             return sender in self._photos
 
-    def pop(self, sender):
-        """Return and forget the sender's photo path, or None."""
+    def get(self, sender):
+        """The sender's PhotoSession (not refreshed), or None."""
         with self._lock:
             self._purge()
-            entry = self._photos.pop(sender, None)
-            return entry[0] if entry else None
+            return self._photos.get(sender)
+
+    def request(self, sender, message_id, options, send_text, send_image):
+        """Queue a choice on the sender's photo and refresh its expiry.
+        Returns (session, start): start is True if the caller must start a
+        job to drain the queue (none is running), or (None, False) if no
+        photo is pending."""
+        with self._lock:
+            self._purge()
+            session = self._photos.get(sender)
+            if session is None:
+                return None, False
+            session.last_used = self._clock()
+            session.queue.append((message_id, options, send_text, send_image))
+            start = not session.running
+            session.running = True
+            return session, start
+
+    def next_request(self, session):
+        """The next queued choice for the running job, or None, in which case
+        the job is over (running is cleared under the same lock, so a choice
+        queued meanwhile always starts a new job)."""
+        with self._lock:
+            if session.queue:
+                return session.queue.pop(0)
+            session.running = False
+            return None
+
+    def touch(self, session):
+        """Refresh the session's expiry (after a job used it)."""
+        with self._lock:
+            session.last_used = self._clock()
 
     def clear(self):
         with self._lock:
@@ -155,31 +207,36 @@ PENDING = PendingPhotos()
 _STUDIO_WORDS = {"studio", "target", "image", "picture", "preview", "finish"}
 _ISSUE_WORDS = {"issue", "issues", "list", "problem", "problems", "defects", "fix", "report"}
 _BOTH_WORDS = {"both", "all", "everything"}
+# Words that may sit between option numbers ("1 and 3", "options 1, 2 please").
+_FILLER_WORDS = {"and", "or", "plus", "also", "then", "with", "option", "options", "number",
+                 "please", "pls", "only", "the", "me", "send", "want", "need", "give"}
 
 
-def parse_choice(text):
-    """Map the dealer's reply to "studio", "issues", "both", or None.
-    Accepts 1/2/3 (also "1 - studio", "option 2", "3️⃣") and words such as
-    studio / issues / both."""
+def parse_choices(text):
+    """Map the dealer's reply to the set of options it asks for (a subset of
+    {"studio", "issues"}), or None. Every option mentioned counts:
+    "1 2", "1,2", "1 and 3", "3️⃣", "option 2", "studio and issues", "both".
+    3 means {studio, issues}. Numbers in ordinary sentences ("I have 3 cars
+    to do today") are ignored."""
     words = re.findall(r"[a-z0-9]+", (text or "").lower())
     if not words:
         return None
-    if words[0] in MODES:
-        return MODES[words[0]]
-    numbers = {w for w in words if w in MODES}
-    if len(words) <= 3 and len(numbers) == 1:
-        return MODES[numbers.pop()]
+    options = set()
+    numbers = [w for w in words if w in NUMBER_OPTIONS]
+    keywords = _STUDIO_WORDS | _ISSUE_WORDS | _BOTH_WORDS
+    if numbers and (words[0] in NUMBER_OPTIONS or len(words) <= 3
+                    or all(w in NUMBER_OPTIONS or w in _FILLER_WORDS or w in keywords
+                           for w in words)):
+        for number in numbers:
+            options |= NUMBER_OPTIONS[number]
     found = set(words)
     if found & _BOTH_WORDS:
-        return "both"
-    studio, issues = bool(found & _STUDIO_WORDS), bool(found & _ISSUE_WORDS)
-    if studio and issues:
-        return "both"
-    if studio:
-        return "studio"
-    if issues:
-        return "issues"
-    return None
+        options |= {STUDIO, ISSUES}
+    if found & _STUDIO_WORDS:
+        options.add(STUDIO)
+    if found & _ISSUE_WORDS:
+        options.add(ISSUES)
+    return frozenset(options) or None
 
 
 def public_url(path):
@@ -253,14 +310,18 @@ def _store_photo(message_id, sender, download, send_text, received_at):
 
 
 def accept_text(message_id, sender, text, send_text, send_image):
-    """A text (or any non-photo message) arrived: run the chosen mode on the
-    pending photo, or answer with the menu / a photo request."""
-    mode = parse_choice(text)
-    if mode is not None:
-        path = PENDING.pop(sender)
-        if path:
-            log.info("message %s from %s chose %s", message_id, sender, mode)
-            EXECUTOR.submit(run_target_job, message_id, sender, path, send_text, send_image, mode)
+    """A text (or any non-photo message) arrived: run the chosen options on
+    the pending photo (which is kept for further choices), or answer with
+    the menu / a photo request."""
+    options = parse_choices(text)
+    if options is not None:
+        session, start = PENDING.request(sender, message_id, options, send_text, send_image)
+        if session is not None:
+            log.info("message %s from %s chose %s", message_id, sender, "+".join(sorted(options)))
+            if start:
+                EXECUTOR.submit(run_photo_jobs, sender, session)
+            else:
+                log.info("a job is already running on %s's photo; choice queued", sender)
             return
         reply = NOT_IMAGE_MESSAGE
     else:
@@ -271,39 +332,80 @@ def accept_text(message_id, sender, text, send_text, send_image):
 # --- background job ----------------------------------------------------------------
 
 
-def run_target_job(message_id, to, input_path, send_text, send_image, mode="both"):
-    """Process the downloaded photo in one mode and send the result. Every
-    failure ends with a short message to the dealer and a full log entry.
+def run_photo_jobs(to, session):
+    """Answer every choice queued on one pending photo, in order. Only one of
+    these runs per photo at a time (see PendingPhotos.request), so choices
+    made at nearly the same time share one analysis."""
+    while True:
+        request = PENDING.next_request(session)
+        if request is None:
+            return
+        message_id, options, send_text, send_image = request
+        try:
+            run_choice(message_id, to, session, options, send_text, send_image)
+        except Exception:  # run_choice reports its own failures; never leave the queue stuck
+            log.exception("choice %s failed", message_id)
+        PENDING.touch(session)
 
-    mode: "studio" = target image, short caption; "issues" = issue list
-    text only (no image processing); "both" = target image + issue caption.
-    send_text(to, body) and send_image(to, link, caption) are the
-    provider's send functions."""
-    if mode not in WORKING_MESSAGES:
-        raise ValueError(f"unknown mode {mode!r}")
-    safe_send(send_text, to, WORKING_MESSAGES[mode])
 
-    try:
-        started = time.perf_counter()
-        if mode == "issues":
-            output_path, caption = None, list_issues(input_path)
-        else:
-            output_path, caption = make_target_image(input_path, with_issues=(mode == "both"))
-        log.info("%s job for %s done in %.1fs -> %s", mode, message_id,
-                 time.perf_counter() - started, output_path)
-    except RefurbError as exc:
-        log.warning("%s job failed for %s: %s", mode, message_id, exc)
-        safe_send(send_text, to, f"Sorry, I couldn't {FAILED_ACTION[mode]}: {exc}")
+def run_choice(message_id, to, session, options, send_text, send_image):
+    """Work out what is missing for `options` on the session's photo (the
+    analysis and/or the target image), cache it, and send the result. Work
+    already cached is never repeated: the same option asked again just
+    resends it. Every failure ends with a short message to the dealer and a
+    full log entry.
+
+    options: {"studio"} = target image, short caption; {"issues"} = issue
+    list text only (no image processing); both = target image with the issue
+    list as caption. send_text(to, body) and send_image(to, link, caption)
+    are the provider's send functions."""
+    options = frozenset(options)
+    if not options or not options <= {STUDIO, ISSUES}:
+        raise ValueError(f"unknown options {sorted(options)!r}")
+    wants_image, wants_issues = STUDIO in options, ISSUES in options
+    need_image = wants_image and session.target is None
+    # The analysis is retried only if it failed before; a success is reused.
+    need_analysis = session.analysis is None and (wants_issues or need_image)
+    label = "+".join(sorted(options))
+
+    if need_image or need_analysis:
+        safe_send(send_text, to, WORKING_MESSAGE if need_image else ISSUES_WORKING_MESSAGE)
+        try:
+            started = time.perf_counter()
+            if need_analysis:
+                session.analysis = analyse_photo(session.path)  # None if unavailable
+            if need_image:
+                output_path, _, info = make_target_image_with_info(session.path,
+                                                                   analysis=session.analysis)
+                session.target = (output_path, info.get("tip"))
+            log.info("%s job for %s done in %.1fs -> %s", label, message_id,
+                     time.perf_counter() - started, session.target and session.target[0])
+        except RefurbError as exc:
+            log.warning("%s job failed for %s: %s", label, message_id, exc)
+            action = FAILED_ACTION[STUDIO if need_image else ISSUES]
+            safe_send(send_text, to, f"Sorry, I couldn't {action}: {exc}")
+            return
+        except Exception:
+            log.exception("%s job failed for %s", label, message_id)
+            safe_send(send_text, to, GENERIC_ERROR_MESSAGE)
+            return
+    else:
+        log.info("%s for %s: resending cached result", label, message_id)
+
+    if session.analysis is not None and session.issue_text is None:
+        session.issue_text = issue_list_text(session.analysis)
+
+    if not wants_image:
+        safe_send(send_text, to, session.issue_text or issue_list_text(None))
+        if not (session.analysis and session.analysis["shot_type"] == "not_car"):
+            safe_send(send_text, to, MORE_HINT)
         return
-    except Exception:
-        log.exception("%s job failed for %s", mode, message_id)
-        safe_send(send_text, to, GENERIC_ERROR_MESSAGE)
-        return
 
-    if output_path is None:  # issue list, or not a car photo
-        safe_send(send_text, to, caption)
+    output_path, tip = session.target
+    if output_path is None:  # not a car photo: no point offering more
+        safe_send(send_text, to, NOT_CAR_MESSAGE)
         return
-
+    caption = target_caption(session.analysis, tip, with_issues=wants_issues)
     image_caption, overflow = split_caption(caption)
     try:
         send_image(to, public_url(output_path), image_caption)
@@ -313,3 +415,4 @@ def run_target_job(message_id, to, input_path, send_text, send_image, mode="both
         return
     if overflow:
         safe_send(send_text, to, caption)  # the full issue list
+    safe_send(send_text, to, MORE_HINT)

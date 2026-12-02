@@ -21,6 +21,7 @@ sys.path.insert(0, ROOT)
 
 import app  # noqa: E402
 import common  # noqa: E402
+import refurb  # noqa: E402
 from refurb import RefurbError  # noqa: E402
 
 with open(os.path.join(os.path.dirname(__file__), "sample_text_payload.json"), encoding="utf-8") as f:
@@ -29,6 +30,17 @@ with open(os.path.join(os.path.dirname(__file__), "sample_text_payload.json"), e
 SENDER = "919999999999"
 OUT = os.path.join(common.OUTPUT_DIR, "abc_target.jpg")
 OUT_URL = "https://bot.example.com/static/outputs/abc_target.jpg"
+
+# A fake Gemini analysis; the captions below are built from it by the real
+# refurb helpers.
+DENT = {"type": "dent", "location": "front door", "severity": "moderate", "box_2d": [1, 1, 50, 50]}
+ANALYSIS = {"shot_type": "exterior", "ground_side": "bottom", "rotation": 0, "issues": [DENT]}
+NOT_CAR = {"shot_type": "not_car", "ground_side": "bottom", "rotation": 0, "issues": []}
+ISSUE_TEXT = "Fix before reconditioning:\n- Dent, front door [moderate]: needs repair"
+STUDIO_CAPTION = "Target preview."
+BOTH_CAPTION = ("Target preview. To reach this, fix:\n"
+                "- Dent, front door [moderate]: needs repair (not shown fixed)")
+MAKE_RESULT = (OUT, "caption is rebuilt by common", {"tip": None})
 
 
 def image_payload(message_id="wamid.IMG", media_id="MEDIA123"):
@@ -86,13 +98,14 @@ class WebhookTests(unittest.TestCase):
             mock.patch.object(app, "send_text"),
             mock.patch.object(app, "send_image"),
             mock.patch.object(app, "download_media", side_effect=lambda media_id: f"in_{media_id}.jpg"),
-            mock.patch.object(common, "make_target_image", return_value=(OUT, "Target preview. Fix: x")),
-            mock.patch.object(common, "list_issues", return_value="Fix before reconditioning:\n- Dent"),
+            mock.patch.object(common, "make_target_image_with_info", return_value=MAKE_RESULT),
+            mock.patch.object(common, "analyse_photo", return_value=ANALYSIS),
         ]
         for p in self.patches:
             p.start()
         self.send_text, self.send_image = app.send_text, app.send_image
-        self.download, self.make, self.issues = app.download_media, common.make_target_image, common.list_issues
+        self.download, self.make = app.download_media, common.make_target_image_with_info
+        self.analyse = common.analyse_photo
 
     def tearDown(self):
         for p in reversed(self.patches):
@@ -154,41 +167,50 @@ class WebhookTests(unittest.TestCase):
         self.download.assert_called_once_with("MEDIA123")
         self.send_text.assert_called_once_with(SENDER, common.MENU_MESSAGE)
         self.make.assert_not_called()
-        self.issues.assert_not_called()
+        self.analyse.assert_not_called()
         self.send_image.assert_not_called()
         self.assertTrue(common.PENDING.has(SENDER))
 
+    def test_menu_mentions_several_choices(self):
+        self.assertIn("You can reply with several, like 1 2.", common.MENU_MESSAGE)
+
     def test_reply_1_studio_image_short_caption(self):
-        self.make.return_value = (OUT, "Target preview.")
         self.assertEqual(self.photo_then("1"), 200)
-        self.make.assert_called_once_with("in_MEDIA123.jpg", with_issues=False)
-        self.issues.assert_not_called()
-        self.send_image.assert_called_once_with(SENDER, OUT_URL, "Target preview.")
-        self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.WORKING_MESSAGE])
-        self.assertFalse(common.PENDING.has(SENDER))
+        self.analyse.assert_called_once_with("in_MEDIA123.jpg")
+        self.make.assert_called_once_with("in_MEDIA123.jpg", analysis=ANALYSIS)
+        self.send_image.assert_called_once_with(SENDER, OUT_URL, STUDIO_CAPTION)
+        self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.WORKING_MESSAGE, common.MORE_HINT])
+        self.assertTrue(common.PENDING.has(SENDER))  # kept for more choices
+
+    def test_studio_caption_keeps_cut_off_tip(self):
+        self.make.return_value = (OUT, "x", {"tip": refurb.CUT_OFF_TIP})
+        self.photo_then("1")
+        self.send_image.assert_called_once_with(SENDER, OUT_URL,
+                                                f"{STUDIO_CAPTION}\n\n{refurb.CUT_OFF_TIP}")
 
     def test_reply_2_issue_list_only(self):
         self.photo_then("2")
-        self.issues.assert_called_once_with("in_MEDIA123.jpg")
+        self.analyse.assert_called_once_with("in_MEDIA123.jpg")
         self.make.assert_not_called()
         self.send_image.assert_not_called()
         self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.ISSUES_WORKING_MESSAGE,
-                                        "Fix before reconditioning:\n- Dent"])
-        self.assertFalse(common.PENDING.has(SENDER))
+                                        ISSUE_TEXT, common.MORE_HINT])
+        self.assertTrue(common.PENDING.has(SENDER))
 
     def test_reply_3_both(self):
         self.photo_then("3")
-        self.make.assert_called_once_with("in_MEDIA123.jpg", with_issues=True)
-        self.send_image.assert_called_once_with(SENDER, OUT_URL, "Target preview. Fix: x")
-        self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.WORKING_MESSAGE])
+        self.make.assert_called_once_with("in_MEDIA123.jpg", analysis=ANALYSIS)
+        self.send_image.assert_called_once_with(SENDER, OUT_URL, BOTH_CAPTION)
+        self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.WORKING_MESSAGE, common.MORE_HINT])
 
     def test_reply_words(self):
-        for word, mode_call in (("Studio", "make"), ("issues please", "issues"), ("both", "make")):
+        for word, image in (("Studio", True), ("issues please", False), ("both", True)):
             with self.subTest(word=word):
                 self.make.reset_mock()
-                self.issues.reset_mock()
+                self.analyse.reset_mock()
                 self.photo_then(word, media_id=f"M_{word}")
-                getattr(self, mode_call).assert_called_once()
+                self.analyse.assert_called_once()
+                self.assertEqual(self.make.call_count, int(image))
                 app._seen.clear()
 
     def test_invalid_reply_resends_menu_and_keeps_photo(self):
@@ -196,13 +218,109 @@ class WebhookTests(unittest.TestCase):
         self.make.assert_not_called()
         self.assertEqual(self.texts(), [common.MENU_MESSAGE, common.MENU_MESSAGE])
         self.post(text_payload("2"))
-        self.issues.assert_called_once_with("in_MEDIA123.jpg")
+        self.analyse.assert_called_once_with("in_MEDIA123.jpg")
 
-    def test_second_choice_after_job_gets_photo_request(self):
-        self.photo_then("3")
+    def test_unrecognised_text_after_a_result_resends_menu(self):
+        self.photo_then("2")
+        self.post(text_payload("thanks"))
+        self.assertEqual(self.texts()[-1], common.MENU_MESSAGE)
+
+    # --- one photo, several choices -------------------------------------------
+
+    def test_2_then_1_uses_same_photo_without_reanalysing(self):
+        self.photo_then("2")
         self.post(text_payload("1"))
-        self.assertEqual(self.make.call_count, 1)
-        self.assertEqual(self.texts()[-1], common.NOT_IMAGE_MESSAGE)
+        self.analyse.assert_called_once_with("in_MEDIA123.jpg")
+        self.make.assert_called_once_with("in_MEDIA123.jpg", analysis=ANALYSIS)
+        self.send_image.assert_called_once_with(SENDER, OUT_URL, STUDIO_CAPTION)
+        self.assertNotIn(common.NOT_IMAGE_MESSAGE, self.texts())
+        self.assertEqual(self.texts()[-2:], [common.WORKING_MESSAGE, common.MORE_HINT])
+
+    def test_1_then_2_sends_cached_issue_list_with_no_new_work(self):
+        self.photo_then("1")
+        self.send_text.reset_mock()
+        self.post(text_payload("2"))
+        self.analyse.assert_called_once()
+        self.make.assert_called_once()
+        self.assertEqual(self.texts(), [ISSUE_TEXT, common.MORE_HINT])  # no "working" message
+
+    def test_3_after_1_and_2_reuses_everything(self):
+        self.photo_then("1")
+        self.post(text_payload("2"))
+        self.post(text_payload("3"))
+        self.analyse.assert_called_once()
+        self.make.assert_called_once()
+        self.assertEqual(self.send_image.call_args_list[-1], mock.call(SENDER, OUT_URL, BOTH_CAPTION))
+
+    def test_several_options_in_one_reply_run_combined_once(self):
+        for reply in ("1 2", "1,2", "1 and 3", "studio and issues", "2, 1 please"):
+            with self.subTest(reply=reply):
+                common.PENDING.clear()
+                for m in (self.make, self.analyse, self.send_image, self.send_text):
+                    m.reset_mock()
+                self.photo_then(reply, media_id=f"M_{reply}")
+                self.analyse.assert_called_once()
+                self.make.assert_called_once()
+                self.send_image.assert_called_once_with(SENDER, OUT_URL, BOTH_CAPTION)
+                self.assertNotIn(ISSUE_TEXT, self.texts())  # not sent a second time as text
+                app._seen.clear()
+
+    def test_repeating_an_option_resends_cached_result(self):
+        self.photo_then("1")
+        self.post(text_payload("1"))
+        self.make.assert_called_once()
+        self.analyse.assert_called_once()
+        self.assertEqual(self.send_image.call_args_list,
+                         [mock.call(SENDER, OUT_URL, STUDIO_CAPTION)] * 2)
+        self.assertEqual(self.texts().count(common.WORKING_MESSAGE), 1)
+
+        self.post(text_payload("2"))
+        self.post(text_payload("2"))
+        self.analyse.assert_called_once()
+        self.assertEqual(self.texts().count(ISSUE_TEXT), 2)
+        self.assertNotIn(common.ISSUES_WORKING_MESSAGE, self.texts())
+
+    def test_failed_analysis_is_retried_on_next_choice(self):
+        self.analyse.return_value = None  # Gemini unavailable
+        self.photo_then("2")
+        self.assertTrue(self.texts()[-2].startswith("Issue list unavailable"), self.texts())
+        self.analyse.return_value = ANALYSIS
+        self.post(text_payload("2"))
+        self.assertEqual(self.analyse.call_count, 2)
+        self.assertEqual(self.texts()[-2], ISSUE_TEXT)
+
+    def test_image_built_without_analysis_is_still_cached(self):
+        self.analyse.return_value = None
+        self.photo_then("1")
+        self.make.assert_called_once_with("in_MEDIA123.jpg", analysis=None)
+        self.post(text_payload("1"))
+        self.make.assert_called_once()
+        self.analyse.assert_called_once()  # the image was cached, so no new analysis either
+
+    def test_choices_at_the_same_time_share_one_analysis(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_analyse(_path):
+            started.set()
+            release.wait(5)
+            return ANALYSIS
+
+        self.analyse.side_effect = slow_analyse
+        self.post(image_payload())
+        with mock.patch.object(common, "EXECUTOR", ThreadPoolExecutor(max_workers=2)) as pool:
+            self.post(text_payload("2"))
+            self.assertTrue(started.wait(5))
+            self.post(text_payload("1"))  # arrives while the analysis is still running
+            release.set()
+            pool.shutdown(wait=True)
+        self.analyse.assert_called_once()
+        self.make.assert_called_once()
+        self.send_image.assert_called_once_with(SENDER, OUT_URL, STUDIO_CAPTION)
+        self.assertIn(ISSUE_TEXT, self.texts())
+        self.assertFalse(common.PENDING.get(SENDER).running)
+
+    # --- expiry and replacement ------------------------------------------------
 
     def test_pending_photo_expires_after_15_minutes(self):
         self.post(image_payload())
@@ -215,15 +333,36 @@ class WebhookTests(unittest.TestCase):
         self.post(image_payload())
         self.clock.t += 15 * 60 - 1
         self.post(text_payload("1"))
-        self.make.assert_called_once_with("in_MEDIA123.jpg", with_issues=False)
+        self.make.assert_called_once_with("in_MEDIA123.jpg", analysis=ANALYSIS)
+
+    def test_expiry_timer_restarts_on_each_use(self):
+        self.post(image_payload())
+        self.clock.t += 14 * 60
+        self.post(text_payload("2"))
+        self.clock.t += 14 * 60  # 28 min after the photo, 14 after its last use
+        self.post(text_payload("1"))
+        self.make.assert_called_once()
+        self.clock.t += 15 * 60 + 1
+        self.post(text_payload("1"))
+        self.assertEqual(self.texts()[-1], common.NOT_IMAGE_MESSAGE)
+        self.assertEqual(self.send_image.call_count, 1)
 
     def test_new_photo_replaces_pending(self):
         self.post(image_payload(message_id="wamid.A", media_id="A"))
         self.clock.t += 1
         self.post(image_payload(message_id="wamid.B", media_id="B"))
         self.post(text_payload("3"))
-        self.make.assert_called_once_with("in_B.jpg", with_issues=True)
+        self.make.assert_called_once_with("in_B.jpg", analysis=ANALYSIS)
         self.assertEqual(self.texts().count(common.MENU_MESSAGE), 2)
+
+    def test_new_photo_replaces_cached_results(self):
+        self.post(image_payload(message_id="wamid.A", media_id="A"))
+        self.post(text_payload("3"))
+        self.clock.t += 1
+        self.post(image_payload(message_id="wamid.B", media_id="B"))
+        self.post(text_payload("3"))
+        self.assertEqual([c[0][0] for c in self.analyse.call_args_list], ["in_A.jpg", "in_B.jpg"])
+        self.assertEqual([c[0][0] for c in self.make.call_args_list], ["in_A.jpg", "in_B.jpg"])
 
     def test_failed_new_photo_drops_old_pending(self):
         self.post(image_payload(message_id="wamid.A", media_id="A"))
@@ -258,18 +397,25 @@ class WebhookTests(unittest.TestCase):
     # --- job results and errors ---------------------------------------------
 
     def test_long_caption_split(self):
-        caption = "Target preview. To reach this, fix:\n" + "\n".join(f"- Scratch {i}" + "x" * 80 for i in range(14))
-        self.make.return_value = (OUT, caption)
+        issues = [dict(DENT, type="scratch", location=f"panel {i} " + "x" * 80) for i in range(12)]
+        self.analyse.return_value = dict(ANALYSIS, issues=issues)
         self.photo_then("3")
+        caption = refurb.target_caption(self.analyse.return_value)
+        self.assertGreater(len(caption), app.CAPTION_LIMIT)
         sent_caption = self.send_image.call_args[0][2]
         self.assertLessEqual(len(sent_caption), app.CAPTION_LIMIT)
-        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, caption))
+        self.assertEqual(self.send_text.call_args_list[-2], mock.call(SENDER, caption))
+        self.assertEqual(self.texts()[-1], common.MORE_HINT)
 
-    def test_not_car_sends_caption_only(self):
-        self.make.return_value = (None, "Please send a car")
+    def test_not_car_sends_message_only(self):
+        self.analyse.return_value = NOT_CAR
+        self.make.return_value = (None, refurb.NOT_CAR_MESSAGE, {"tip": None})
         self.photo_then("1")
         self.send_image.assert_not_called()
-        self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, "Please send a car"))
+        self.assertEqual(self.texts()[-1], refurb.NOT_CAR_MESSAGE)  # no "more on this photo" hint
+        self.post(text_payload("2"))
+        self.analyse.assert_called_once()
+        self.assertEqual(self.texts()[-1], refurb.NOT_CAR_MESSAGE)
 
     def test_download_error_message(self):
         self.download.side_effect = RuntimeError("404")
@@ -280,17 +426,25 @@ class WebhookTests(unittest.TestCase):
     def test_refurb_error_message(self):
         self.make.side_effect = RefurbError("service busy")
         self.photo_then("3")
-        self.assertIn("service busy", self.texts()[-1])
+        self.assertEqual(self.texts()[-1], "Sorry, I couldn't make a target preview: service busy")
 
-    def test_issues_refurb_error_message(self):
-        self.issues.side_effect = RefurbError("service busy")
-        self.photo_then("2")
-        self.assertEqual(self.texts()[-1], "Sorry, I couldn't check your photo: service busy")
+    def test_failed_image_can_be_retried_and_keeps_analysis(self):
+        self.make.side_effect = [RefurbError("service busy"), MAKE_RESULT]
+        self.photo_then("1")
+        self.post(text_payload("1"))
+        self.assertEqual(self.make.call_count, 2)
+        self.analyse.assert_called_once()
+        self.send_image.assert_called_once_with(SENDER, OUT_URL, STUDIO_CAPTION)
 
     def test_unexpected_error_message(self):
         self.make.side_effect = ValueError("boom")
         self.photo_then("3")
         self.assertEqual(self.send_text.call_args_list[-1], mock.call(SENDER, common.GENERIC_ERROR_MESSAGE))
+
+    def test_unexpected_analysis_error_message(self):
+        self.analyse.side_effect = ValueError("bad file")
+        self.photo_then("2")
+        self.assertEqual(self.texts()[-1], common.GENERIC_ERROR_MESSAGE)
 
     def test_send_image_failure_message(self):
         self.send_image.side_effect = RuntimeError("HTTP 400")
@@ -322,7 +476,7 @@ class WebhookTests(unittest.TestCase):
         def slow_make(*_args, **_kwargs):
             release.wait(5)
             done.set()
-            return OUT, "cap"
+            return MAKE_RESULT
 
         self.post(image_payload())
         self.make.side_effect = slow_make
@@ -378,43 +532,77 @@ class WebhookTests(unittest.TestCase):
 
 
 class ConversationUnitTests(unittest.TestCase):
-    """common.parse_choice and common.PendingPhotos on their own."""
+    """common.parse_choices and common.PendingPhotos on their own."""
 
-    def test_parse_choice(self):
-        cases = {"1": "studio", " 2 ": "issues", "3.": "both", "3️⃣": "both", "1 - studio": "studio",
-                 "option 2": "issues", "Studio": "studio", "studio finish": "studio",
-                 "Issues": "issues", "issue list only": "issues", "BOTH": "both",
-                 "studio and issues": "both", "hi": None, "": None, None: None,
-                 "I have 3 cars to do today": None, "4": None, "ok": None}
+    def test_parse_choices(self):
+        S, I = common.STUDIO, common.ISSUES
+        both = {S, I}
+        cases = {"1": {S}, " 2 ": {I}, "3.": both, "3️⃣": both, "1 - studio": {S},
+                 "option 2": {I}, "Studio": {S}, "studio finish": {S},
+                 "Issues": {I}, "issue list only": {I}, "BOTH": both,
+                 "studio and issues": both, "Studio & Issues": both,
+                 "1 2": both, "1,2": both, "1, 2": both, "2 1": both, "1,3": both, "1 and 3": both,
+                 "2 and 1 please": both, "options 1 and 2 please": both, "3 3": both,
+                 "1 1": {S}, "2,2": {I},
+                 "hi": None, "": None, None: None, "I have 3 cars to do today": None,
+                 "4": None, "12": None, "ok": None, "thanks": None}
         for text, expected in cases.items():
-            self.assertEqual(common.parse_choice(text), expected, text)
+            result = common.parse_choices(text)
+            self.assertEqual(result, None if expected is None else frozenset(expected), text)
 
     def test_pending_out_of_order_download_keeps_newest(self):
         pending = common.PendingPhotos(clock=FakeClock(100))
         self.assertTrue(pending.put("a", "new.jpg", received_at=100))
         self.assertFalse(pending.put("a", "old.jpg", received_at=99))
-        self.assertEqual(pending.pop("a"), "new.jpg")
-        self.assertIsNone(pending.pop("a"))
+        self.assertEqual(pending.get("a").path, "new.jpg")
 
     def test_pending_is_per_sender_and_expires(self):
         clock = FakeClock(0)
         pending = common.PendingPhotos(ttl=60, clock=clock)
         pending.put("a", "a.jpg", 0)
+        clock.t = 30
         pending.put("b", "b.jpg", 30)
         clock.t = 61
         self.assertFalse(pending.has("a"))
-        self.assertEqual(pending.pop("b"), "b.jpg")
+        self.assertEqual(pending.get("b").path, "b.jpg")
 
-    def test_pending_thread_safe_single_pop(self):
+    def test_pending_request_refreshes_expiry_and_keeps_photo(self):
+        clock = FakeClock(0)
+        pending = common.PendingPhotos(ttl=60, clock=clock)
+        pending.put("a", "a.jpg", 0)
+        clock.t = 50
+        session, start = pending.request("a", "m1", {"issues"}, None, None)
+        self.assertTrue(start)
+        self.assertEqual(pending.next_request(session)[0], "m1")
+        self.assertIsNone(pending.next_request(session))  # queue drained, job over
+        clock.t = 100  # 100 s after the photo, 50 after it was used
+        self.assertIs(pending.get("a"), session)
+        clock.t = 111
+        self.assertIsNone(pending.get("a"))
+        self.assertEqual(pending.request("a", "m2", {"issues"}, None, None), (None, False))
+
+    def test_pending_only_one_job_per_photo(self):
+        """Many choices at once: exactly one caller is told to start a job,
+        the rest are queued for it."""
         pending = common.PendingPhotos()
         pending.put("a", "a.jpg", pending.now())
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(lambda _: pending.pop("a"), range(50)))
-        self.assertEqual([r for r in results if r], ["a.jpg"])
+            results = list(pool.map(lambda i: pending.request("a", f"m{i}", {"studio"}, None, None),
+                                    range(50)))
+        self.assertEqual(sum(start for _, start in results), 1)
+        session = pending.get("a")
+        self.assertEqual(len(session.queue), 50)
+        self.assertTrue(session.running)
+        while pending.next_request(session):
+            pass
+        self.assertFalse(session.running)
+        self.assertTrue(pending.request("a", "again", {"studio"}, None, None)[1])
 
-    def test_run_target_job_rejects_unknown_mode(self):
-        with self.assertRaises(ValueError):
-            common.run_target_job("m", SENDER, "in.jpg", mock.Mock(), mock.Mock(), mode="fast")
+    def test_run_choice_rejects_unknown_options(self):
+        session = common.PhotoSession("in.jpg", 0, 0)
+        for options in (set(), {"fast"}, {"studio", "fast"}):
+            with self.assertRaises(ValueError):
+                common.run_choice("m", SENDER, session, options, mock.Mock(), mock.Mock())
 
 
 class GraphCallTests(unittest.TestCase):
