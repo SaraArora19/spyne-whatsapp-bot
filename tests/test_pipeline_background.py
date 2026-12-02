@@ -64,7 +64,7 @@ class KeepBackgroundTests(unittest.TestCase):
                                     fill=(180, 30, 30))  # "car"
         img.save(self.input, "JPEG")
         self.output = self.input + "_out.jpg"
-        self.regions = []
+        self.regions, self.rgbs = [], []
 
     def tearDown(self):
         for path in (self.input, self.output):
@@ -73,6 +73,7 @@ class KeepBackgroundTests(unittest.TestCase):
 
     def enhance(self, rgb, alpha):
         self.regions.append(alpha.copy())
+        self.rgbs.append(np.array(rgb, copy=True))
         return rgb, {"enhanced": True}
 
     def run_pipeline(self, **kwargs):
@@ -117,12 +118,131 @@ class KeepBackgroundTests(unittest.TestCase):
                                           force_interior=True)
         self.assertTrue((self.regions[-1] == 1.0).all())
 
+    def test_lighting_correction_runs_by_default(self):
+        for kwargs in ({}, {"keep_background": True}):
+            with self.subTest(**kwargs), mock.patch.object(
+                    pipeline, "_correct_lighting", wraps=pipeline._correct_lighting) as correct:
+                _, stats, _, _ = self.run_pipeline(**kwargs)
+            correct.assert_called_once()
+            self.assertTrue(stats["lighting_corrected"])
+
+    def test_correct_lighting_false_keeps_photo_lighting(self):
+        with mock.patch.object(pipeline, "_correct_lighting") as correct:
+            path, stats, compose, _ = self.run_pipeline(keep_background=True, correct_lighting=False)
+        correct.assert_not_called()
+        compose.assert_not_called()
+        self.assertFalse(stats["lighting_corrected"])
+        # enhance got the photo's own pixels, untouched.
+        original = np.asarray(pipeline.load_image(self.input)).astype(np.float32) / 255.0
+        self.assertEqual(self.rgbs[-1].shape, original.shape)
+        self.assertTrue(np.array_equal(self.rgbs[-1], original))
+
     def test_keep_background_still_applies_rotation(self):
         path, stats, compose, _ = self.run_pipeline(keep_background=True, rotate=90)
         compose.assert_not_called()
         self.assertEqual(stats["rotation"], 90)
         with Image.open(path) as out:
             self.assertEqual(out.size, (self.H, self.W))
+
+
+class MenuOptionsEndToEndTests(unittest.TestCase):
+    """Each menu option through common.run_choice with the real refurb and
+    pipeline code (Gemini, rembg and the WhatsApp sends are faked): option 4
+    keeps the photo's own lighting and runs only the targeted fixes; options
+    1-3 still get the lighting correction and detail()."""
+
+    W, H = 480, 320
+    # A scratch inside the car (boxes are [ymin, xmin, ymax, xmax], 0-1000).
+    SCRATCH = {"type": "scratch", "location": "door", "severity": "minor", "box_2d": [420, 400, 560, 600]}
+    ANALYSIS = {"shot_type": "exterior", "ground_side": "bottom", "rotation": 0, "issues": [SCRATCH]}
+
+    def setUp(self):
+        import common
+        import refurb
+        self.common, self.refurb = common, refurb
+        self.tmp = tempfile.mkdtemp()
+        self.input = os.path.join(self.tmp, "car.jpg")
+        img = Image.new("RGB", (self.W, self.H), (90, 140, 70))
+        ImageDraw.Draw(img).ellipse((self.W * 0.2, self.H * 0.25, self.W * 0.8, self.H * 0.75),
+                                    fill=(180, 30, 30))
+        img.save(self.input, "JPEG")
+        self.patches = [
+            mock.patch.dict(sys.modules, {"pipeline": pipeline}),  # refurb imports it lazily
+            mock.patch.object(common, "analyse_photo", return_value=self.ANALYSIS),
+            mock.patch.object(common, "public_url", side_effect=lambda path: "url:" + path),
+            mock.patch.object(pipeline, "_correct_lighting", wraps=pipeline._correct_lighting),
+            mock.patch.object(pipeline, "_compose", wraps=pipeline._compose),
+            mock.patch.object(refurb, "detail", wraps=refurb.detail),
+            mock.patch.object(refurb, "apply_fixes", wraps=refurb.apply_fixes),
+        ]
+        for p in self.patches:
+            p.start()
+        self.correct, self.compose = pipeline._correct_lighting, pipeline._compose
+        self.detail, self.fixes = refurb.detail, refurb.apply_fixes
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        for name in os.listdir(self.tmp):
+            os.remove(os.path.join(self.tmp, name))
+        os.rmdir(self.tmp)
+
+    def choose(self, *options, session=None):
+        session = session or self.common.PhotoSession(self.input, 0, 0)
+        self.send_text, self.send_image = mock.Mock(), mock.Mock()
+        self.common.run_choice("m", "dealer", session, set(options), self.send_text, self.send_image)
+        return session
+
+    def reset(self):
+        for m in (self.correct, self.compose, self.detail, self.fixes):
+            m.reset_mock()
+
+    def test_option_4_skips_lighting_and_detail_but_runs_targeted_fixes(self):
+        session = self.choose(self.common.NATURAL)
+        self.correct.assert_not_called()
+        self.detail.assert_not_called()
+        self.compose.assert_not_called()
+        self.fixes.assert_called_once()
+        located = self.fixes.call_args[0][2]
+        self.assertEqual([i["type"] for i in located], ["scratch"])
+        path, _, background = session.natural
+        self.assertTrue(path.endswith("car_natural.jpg"))
+        self.assertEqual(background, "original")
+        with Image.open(path) as out:
+            self.assertEqual(out.size, (self.W, self.H))  # original framing
+        url, caption = self.send_image.call_args[0][1:]
+        self.assertEqual(url, "url:" + path)
+        self.assertEqual(caption, "Target preview (natural lighting). To reach this, fix:\n"
+                                  "- Scratch, door [minor]")
+
+    def test_options_1_and_3_still_correct_lighting_and_detail(self):
+        S, I = self.common.STUDIO, self.common.ISSUES
+        for options in ((S,), (S, I)):
+            with self.subTest(options=options):
+                self.reset()
+                session = self.choose(*options)
+                self.correct.assert_called_once()
+                self.detail.assert_called_once()
+                self.fixes.assert_called_once()
+                self.compose.assert_called_once()  # studio background
+                self.assertTrue(session.target[0].endswith("car_target.jpg"))
+                self.assertEqual(session.target[2], "studio")
+
+    def test_option_2_builds_no_image(self):
+        self.choose(self.common.ISSUES)
+        for m in (self.correct, self.detail, self.fixes, self.compose):
+            m.assert_not_called()
+        self.send_image.assert_not_called()
+
+    def test_options_1_and_4_on_one_photo_keep_separate_images(self):
+        session = self.choose(self.common.STUDIO)
+        self.choose(self.common.NATURAL, session=session)
+        self.assertNotEqual(session.target[0], session.natural[0])
+        self.assertTrue(os.path.exists(session.target[0]) and os.path.exists(session.natural[0]))
+        # One lighting correction and one detail() pass in total: option 1's only.
+        self.correct.assert_called_once()
+        self.detail.assert_called_once()
+        self.assertEqual(self.fixes.call_count, 2)
 
 
 if __name__ == "__main__":

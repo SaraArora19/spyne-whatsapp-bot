@@ -122,9 +122,12 @@ class AnalyseOnceTests(unittest.TestCase):
         out = self.path + "_target.jpg"
         try:
             with self.fake_pipeline(), mock.patch.object(refurb, "_analyse") as analyse:
+                process = sys.modules["pipeline"].process_image_with_stats
                 path, caption, info = refurb.make_target_image_with_info(
                     self.path, out, analysis=self.ANALYSIS)
             analyse.assert_not_called()
+            self.assertEqual(process.call_args.kwargs["keep_background"], False)
+            self.assertEqual(process.call_args.kwargs["correct_lighting"], True)  # options 1/3 unchanged
             self.assertEqual(path, out)
             self.assertEqual(caption, refurb.target_caption(self.ANALYSIS))
             self.assertIsNone(info["tip"])
@@ -158,6 +161,7 @@ class AnalyseOnceTests(unittest.TestCase):
                     self.path, out, analysis=self.ANALYSIS, keep_background=True)
             analyse.assert_not_called()
             self.assertTrue(process.call_args.kwargs["keep_background"])
+            self.assertFalse(process.call_args.kwargs["correct_lighting"])  # photo's own lighting
             self.assertEqual(path, out)
             self.assertEqual(caption, "Target preview (natural lighting). To reach this, fix:\n"
                                       "- Scratch, rear bumper [minor]\n"

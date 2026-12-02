@@ -38,16 +38,22 @@ team, not a customer-facing before/after.
    - `2` Issues: Gemini analysis only, sent as text — no background removal,
      OpenCV fixes or studio background, so it is fast.
    - `3` Both: the studio target image with the issue list as its caption.
-   - `4` Natural lighting: the same Gemini analysis, targeted OpenCV fixes
-     and detailing on the car, but **no** cutout, studio background or
-     shadow — the original background and framing are kept (nothing
-     cropped; rotation still applies). Caption: "Target preview (natural
-     lighting)." plus the issue list (dents / broken parts marked "needs
-     repair"), and never the "send a full-car photo" tip, since nothing was
-     skipped by mistake. Implemented as `keep_background=True` on
+   - `4` Natural lighting: the photo keeps **its own lighting**. The same
+     Gemini analysis drives **only the targeted OpenCV fixes** (scratch,
+     scuff, dirt, tyre mud) inside Gemini's boxes on the car — no
+     white-balance / exposure correction (`_correct_lighting`), no general
+     detailing pass (`detail()`: CLAHE, denoise, vibrance, gloss), and no
+     cutout, studio background or shadow. The original background and
+     framing are kept (nothing cropped; rotation still applies). Caption:
+     "Target preview (natural lighting)." plus the issue list (dents /
+     broken parts marked "needs repair"), and never the "send a full-car
+     photo" tip, since nothing was skipped by mistake. Implemented as
+     `keep_background=True, correct_lighting=False` on
      `pipeline.process_image_with_stats` (stats: `studio_skipped="requested"`,
-     `background="original"`); unlike `force_interior` it keeps the
-     enhancement inside the car mask.
+     `background="original"`, `lighting_corrected=False`) and refurb
+     skipping `detail()`; unlike `force_interior` the fixes stay inside the
+     car mask. Options 1–3 are unchanged: they still get the lighting
+     correction and `detail()`.
    - The issue list goes out **once per reply**: `4 2` sends just the
      natural image with the list as caption; `3 4` puts the list on the
      studio image and gives the natural image the short caption.
@@ -60,9 +66,11 @@ analysis, its studio image, its natural-lighting image (separately) and its
 issue-list text. A later choice only does the work that is still missing —
 `2` then `1` or `4` runs the Gemini analysis once and reuses it for the
 image — and asking for the same option again resends the cached result
-instead of recomputing. If option `1` already fell back to the original
-background (mask gate failed, car cut off, interior), option `4` reuses that
-same image instead of building it again. This matters because
+instead of recomputing. The studio and natural images are separate files
+(`<name>_target.jpg`, `<name>_natural.jpg`) and never stand in for each
+other: even when option `1` fell back to the original background, its image
+has corrected lighting and detailing, which option `4` leaves out. This
+matters because
 Gemini's free tier allows only about 5 requests a minute. A failed analysis
 is not cached, so the next choice retries it. Choices that arrive while a
 job is still running on the same photo are queued for that job, so two

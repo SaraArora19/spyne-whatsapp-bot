@@ -402,14 +402,19 @@ class WebhookTests(unittest.TestCase):
         self.assertNotIn(ISSUE_TEXT, self.texts())
         self.assertEqual(self.texts()[-1], common.MORE_HINT)
 
-    def test_4_reuses_studio_image_that_fell_back_to_original_background(self):
+    def test_4_builds_its_own_image_even_if_studio_fell_back(self):
+        """A studio image that fell back to the original background still has
+        corrected lighting and detailing, so option 4 doesn't reuse it."""
         fallback = (OUT, "x", {"tip": refurb.CUT_OFF_TIP, "background": "original"})
-        self.make.side_effect = lambda *a, **k: fallback
+        self.make.side_effect = lambda *a, keep_background=False, **k: (
+            NAT_RESULT if keep_background else fallback)
         self.photo_then("1")
         self.post(text_payload("4"))
-        self.make.assert_called_once_with("in_MEDIA123.jpg", analysis=ANALYSIS, keep_background=False)
-        # Same image, natural caption, no cut-off tip.
-        self.assertEqual(self.send_image.call_args_list[-1], mock.call(SENDER, OUT_URL, NATURAL_CAPTION))
+        self.assertEqual(self.make.call_args_list, [
+            mock.call("in_MEDIA123.jpg", analysis=ANALYSIS, keep_background=False),
+            mock.call("in_MEDIA123.jpg", analysis=ANALYSIS, keep_background=True)])
+        self.analyse.assert_called_once()
+        self.assertEqual(self.send_image.call_args_list[-1], mock.call(SENDER, NAT_URL, NATURAL_CAPTION))
 
     def test_4_does_not_reuse_studio_image_with_studio_background(self):
         self.make.side_effect = fake_make

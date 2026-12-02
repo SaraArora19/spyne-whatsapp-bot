@@ -117,7 +117,7 @@ class PhotoSession:
         self.analysis = None    # refurb.analyse_photo() result, once it succeeded
         # Built images, as (output_path or None for not-a-car, tip, background):
         self.target = None      # option 1, studio (may have fallen back to "original")
-        self.natural = None     # option 4, original background on purpose
+        self.natural = None     # option 4: original background and lighting, fixes only
         self.issue_text = None  # the issue list message, once analysis succeeded
         self.queue = []         # choices waiting for the job: (message_id, options, send_text, send_image)
         self.running = False    # a job is draining `queue`
@@ -369,15 +369,10 @@ def run_photo_jobs(to, session):
 
 def _cached_image(session, kind):
     """The cached (output_path, tip, background) for STUDIO or NATURAL, or
-    None. A studio image that fell back to the original background (mask
-    gate, cut-off car, interior) is exactly what NATURAL asks for, so it is
-    reused instead of being built again."""
-    if kind == STUDIO:
-        return session.target
-    if session.natural is None and session.target and session.target[0] \
-            and session.target[2] == "original":
-        session.natural = session.target
-    return session.natural
+    None. The two are never shared: even when the studio image fell back to
+    the original background it has corrected lighting and detailing, which
+    the natural-lighting image leaves out."""
+    return session.target if kind == STUDIO else session.natural
 
 
 def _build_image(session, kind):

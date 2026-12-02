@@ -188,7 +188,9 @@ def make_target_image(input_path, output_path=None, with_issues=True, analysis=A
                       keep_background=False):
     """Return (output_path, caption). output_path is None for non-car photos.
 
-    By default the result is written next to the input as <name>_target.jpg.
+    By default the result is written next to the input as <name>_target.jpg
+    (<name>_natural.jpg with keep_background, so the two never overwrite
+    each other).
     with_issues=False gives the short caption "Target preview." (plus the
     cut-off tip when it applies) instead of the issue list. `analysis` and
     `keep_background`: see make_target_image_with_info.
@@ -256,10 +258,12 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
 
     analysis: an analyse_photo() result to reuse (None = unavailable, build
     without it); by default the analysis is run here.
-    keep_background: the natural-lighting target: same fixes and detailing
-    on the car, but no studio background, cutout or shadow; the original
-    background and framing are kept. Caption "Target preview (natural
-    lighting)." and never the cut-off tip."""
+    keep_background: the natural-lighting target: the photo keeps its own
+    lighting (no white-balance / exposure correction, no detail() pass) and
+    only the targeted fixes run inside Gemini's boxes on the car; no studio
+    background, cutout or shadow; the original background and framing are
+    kept. Caption "Target preview (natural lighting)." and never the
+    cut-off tip."""
     from pipeline import load_image, process_image_with_stats
 
     if scratch_reduction is None:
@@ -284,7 +288,8 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
                                        "tip": None}
 
     if output_path is None:
-        output_path = f"{os.path.splitext(input_path)[0]}_target.jpg"
+        suffix = "_natural.jpg" if keep_background else "_target.jpg"
+        output_path = f"{os.path.splitext(input_path)[0]}{suffix}"
 
     fixes_log = []
 
@@ -297,6 +302,11 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
                 located.append({**issue, "box": box_to_pixels(issue["box_2d"], w, h)})
             rgb, applied = apply_fixes(rgb, alpha, located)
             fixes_log.extend(applied)
+        if keep_background:
+            # Natural lighting: the targeted fixes only, no general detailing
+            # pass (CLAHE, denoise, vibrance, gloss), so the photo keeps its
+            # own light and colour.
+            return rgb, info
         # Generic scratch pass is for paint; upholstery texture would trigger it.
         rgb, detail_info = detail(rgb, alpha,
                                   scratch_reduction=scratch_reduction and shot_type != "interior")
@@ -310,6 +320,7 @@ def make_target_image_with_info(input_path, output_path=None, scratch_reduction=
         input_path, output_path, enhance=enhance,
         force_interior=(shot_type == "interior"), force_exterior=(shot_type == "exterior"),
         rotate=rotation, keep_background=keep_background,
+        correct_lighting=not keep_background,
     )
     _add_label(load_image(output_path)).save(output_path, "JPEG", quality=92, optimize=True)
 

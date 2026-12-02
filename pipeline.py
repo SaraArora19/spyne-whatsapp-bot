@@ -112,7 +112,7 @@ def rotate_image(img, degrees_cw):
 
 def process_image_with_stats(input_path, output_path=None, enhance=None,
                              force_interior=False, force_exterior=False, rotate=0,
-                             keep_background=False):
+                             keep_background=False, correct_lighting=True):
     """Like process_image, but also returns a stats dict:
     shot_type, borders_touched, cut_at_bottom, coverage, semi_transparent,
     and mean HSV saturation of the car pixels: sat_before (original),
@@ -137,6 +137,10 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         classified as usual and the enhancement stays limited to the car mask
         for exteriors. An exterior that would have got the studio has
         stats["studio_skipped"] = "requested".
+    correct_lighting: False skips the white-balance / exposure correction
+        (_correct_lighting), so the photo keeps its own lighting; `enhance`
+        then gets the original pixels. stats["lighting_corrected"] says
+        which. Used with keep_background for the natural-lighting target.
 
     Any exterior also has to pass the mask-quality gate (largest component
     >= MIN_LARGEST_COMPONENT of the mask, solidity >= MIN_SOLIDITY, at most
@@ -192,9 +196,16 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         stats["studio_skipped"] = "requested"
     stats["background"] = "studio" if studio else "original"
 
+    stats["lighting_corrected"] = bool(correct_lighting)
+
+    def lighting(weights):
+        if correct_lighting:
+            return _correct_lighting(rgb, weights)
+        return rgb, rgb  # the photo's own lighting
+
     if not studio:
         weights = np.ones(rgb.shape[:2], dtype=bool)
-        balanced, corrected = _correct_lighting(rgb, weights)
+        balanced, corrected = lighting(weights)
         if enhance:
             # A real interior is all "car"; an exterior close-up still has a
             # usable car mask, so the enhancement stays on the car.
@@ -209,7 +220,7 @@ def process_image_with_stats(input_path, output_path=None, enhance=None,
         if alpha is None:
             alpha = _finish_mask(solid)
         weights = alpha >= 128
-        balanced, corrected = _correct_lighting(rgb, weights)
+        balanced, corrected = lighting(weights)
         if enhance:
             corrected, info = enhance(corrected, alpha.astype(np.float32) / 255.0)
             stats.update(info)
