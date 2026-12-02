@@ -2,8 +2,9 @@
 
 A WhatsApp bot for internal dealer use: a dealer sends a raw photo of a car,
 the bot asks what they need, and replies with a **target preview** image —
-how the car should look once reconditioned, in studio finish — a list of the
-issues found, or both. It's a benchmark for the dealer's own repair/detailing
+how the car should look once reconditioned — in studio finish and/or in
+natural lighting on the original background, a list of the issues found, or
+any mix of these. It's a benchmark for the dealer's own repair/detailing
 team, not a customer-facing before/after.
 
 ## Conversation flow
@@ -32,6 +33,8 @@ team, not a customer-facing before/after.
      sentences ("I have 4 cars") are ignored.
    - Anything else while a photo is pending: the menu is sent again.
    - Text with no pending photo (or after it expired): "Please send a photo of the car."
+   - If Gemini says the photo isn't a car, any option gets that message
+     instead of a result (and no "for more" hint).
 4. **Options**
    - `1` Studio: the target image with a short caption ("Target preview.",
      plus a tip when the photo cuts the car off).
@@ -55,8 +58,11 @@ team, not a customer-facing before/after.
      car mask. Options 1–3 are unchanged: they still get the lighting
      correction and `detail()`.
    - The issue list goes out **once per reply**: `4 2` sends just the
-     natural image with the list as caption; `3 4` puts the list on the
-     studio image and gives the natural image the short caption.
+     natural image with the list as caption; `1 4` sends the studio image
+     with the short caption and the natural image with the list; `3 4` puts
+     the list on the studio image and gives the natural image the short
+     caption. If an image fails, the dealer gets a short error message and
+     the rest of the reply (e.g. the issue list for `3`) is still sent.
 5. **After each result** the bot adds: "Reply 1, 2, 3 or 4 for more on this
    photo, or send a new photo." The photo is **kept**, so the dealer can
    reply `2` and later `1` or `4` without uploading it again.
@@ -66,19 +72,23 @@ analysis, its studio image, its natural-lighting image (separately) and its
 issue-list text. A later choice only does the work that is still missing —
 `2` then `1` or `4` runs the Gemini analysis once and reuses it for the
 image — and asking for the same option again resends the cached result
-instead of recomputing. The studio and natural images are separate files
-(`<name>_target.jpg`, `<name>_natural.jpg`) and never stand in for each
-other: even when option `1` fell back to the original background, its image
-has corrected lighting and detailing, which option `4` leaves out. This
-matters because
-Gemini's free tier allows only about 5 requests a minute. A failed analysis
-is not cached, so the next choice retries it. Choices that arrive while a
-job is still running on the same photo are queued for that job, so two
-replies sent at nearly the same time never cause two Gemini calls.
+instead of recomputing. This matters because Gemini's free tier allows only
+about 5 requests a minute. A failed analysis (or a failed image) is not
+cached, so the next choice retries it. Choices that arrive while a job is
+still running on the same photo are queued for that job, so two replies
+sent at nearly the same time never cause two Gemini calls.
 
-A pending photo expires 15 minutes after it was last used (the timer
-restarts on every choice); a new photo from the same sender replaces it and
-its cached results. The conversation logic is shared by both providers in
+The studio and natural images are separate files (`<name>_target.jpg`,
+`<name>_natural.jpg`) and never stand in for each other: even when option
+`1` fell back to the original background, its image has corrected lighting
+and detailing, which option `4` leaves out.
+
+A pending photo expires **15 minutes after it was last used**: the timer
+starts when the photo is stored and restarts on every choice (and again
+when a job on it finishes), so a dealer can keep asking for more as long as
+they reply within 15 minutes of the last use. A new photo from the same
+sender replaces the pending one and its cached results. The conversation
+logic is shared by both providers in
 `common.py` (`accept_photo`, `accept_text`, `parse_choices`, `run_choice`,
 `PendingPhotos`); `refurb.py` exposes `analyse_photo`, `issue_list_text`,
 `target_caption` and `make_target_image_with_info(..., analysis=...,
@@ -117,23 +127,28 @@ WhatsApp (dealer)
       │
       ▼
 Flask webhook (app.py / vonage_bot.py, shared logic in common.py)
-      │   downloads the photo, replies with the 1/2/3 menu, then runs
+      │   downloads the photo, replies with the 1-4 menu, then runs
       │   the chosen option(s) in a background thread, caching the
       │   results on the pending photo for follow-up choices
       ▼
 refurb.py: analyse_photo() once, then make_target_image_with_info()
-           and/or issue_list_text() (option 2: analysis only)
+           (studio, or keep_background=True for option 4) and/or
+           issue_list_text() (option 2: analysis only)
       ├─ Gemini Vision analysis (shot type, issues, bounding boxes, rotation)
       ├─ targeted_fixes.py — per-issue OpenCV repairs inside each box
       │    (scratch inpainting, mud/tyre cleanup, dirt/paint smoothing)
-      ├─ detailing.py — car-mask-only white balance, CLAHE, vibrance, gloss
+      │    — all image options
+      ├─ pipeline.py lighting correction — scene white balance + exposure
+      │    (options 1/3 only)
+      ├─ detailing.py — car-mask-only CLAHE, denoise, vibrance, gloss,
+      │    sharpening (options 1/3 only)
       └─ pipeline.py — background removal (rembg) + studio background
-           (only when the mask-quality gate passes and option 4 didn't ask
-           to keep the background; otherwise the original background is
-           kept and only targeted fixes + detailing run)
+           (options 1/3, only when the mask-quality gate passes; otherwise,
+           and always for option 4, the original background is kept)
       │
       ▼
-Reply sent back via WhatsApp: target image, issue list, or both
+Reply sent back via WhatsApp: studio and/or natural-lighting target
+image, issue list, or a mix
 ```
 
 Dents and broken parts are not "fixed" in the image — they're listed in the
